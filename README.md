@@ -532,7 +532,7 @@ Sometimes Telegram doesn't send the login code to a third-party client such as T
 3. Scan the QR code in the terminal. Telegram Desktop and Telegram Web can't scan it.
 4. If your account has two-step verification, enter your cloud password when the wizard asks for it.
 
-The QR code expires after about 30 seconds. The wizard then prints a new one, so scan the latest code. Press Ctrl+C to stop.
+The QR code expires after about 30 seconds. The wizard then prints a new one, so scan the latest code. Press Ctrl+C to stop. The wizard shows the QR code only when its output goes to a terminal. If you redirect the output, for example to `tee`, it asks for a login code.
 
 Before you switch to QR, check where the code went. Telegram sends it to the `Telegram` chat in your other logged-in apps first, and sends an SMS only when it can't do that.
 

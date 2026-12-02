@@ -6,7 +6,7 @@ import sys
 from datetime import datetime
 from getpass import getpass
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, TextIO, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import qrcode
@@ -20,6 +20,7 @@ from src.config_loader import _PROVIDER_DEFAULT_MODELS, SUPPORTED_LANGUAGES
 
 T = TypeVar("T")
 LOGIN_METHODS = ["QR code", "Login code"]
+QR_TIMEOUT = 25  # Telegram login tokens expire after 30 s
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_HEADER = (
@@ -124,10 +125,18 @@ def ask_credentials() -> tuple[int, str]:
     return ask_until("api_id", parse_api_id), ask_until("api_hash", parse_non_empty)
 
 
-def print_qr(url: str) -> None:
+def stdout_is_tty() -> bool:
+    return sys.stdout.isatty()
+
+
+def print_qr(url: str, out: TextIO | None = None) -> None:
+    if sys.platform == "win32":
+        import colorama
+
+        colorama.just_fix_windows_console()
     qr = qrcode.QRCode(border=2)
     qr.add_data(url)
-    qr.print_ascii(tty=sys.stdout.isatty(), invert=True)
+    qr.print_ascii(out=out, tty=True)
 
 
 async def sign_in_with_password(client: TelegramClient) -> None:
@@ -149,7 +158,8 @@ async def sign_in_with_qr(client: TelegramClient) -> None:
     while True:
         print_qr(qr.url)
         try:
-            await qr.wait()
+            # Telethon derives the default timeout from local clock vs server expiry: skew breaks it
+            await qr.wait(timeout=QR_TIMEOUT)
             return
         except TimeoutError:
             print("  QR code expired, here is a new one (Ctrl+C to cancel)\n")
@@ -172,7 +182,12 @@ async def sign_in_with_code(client: TelegramClient) -> None:
 
 async def sign_in_user(client: TelegramClient) -> None:
     await client.connect()
-    if await client.is_user_authorized():
+    # unlike is_user_authorized(), get_me() raises RPC errors other than "unauthorized"
+    if await client.get_me() is not None:
+        return
+    if not stdout_is_tty():
+        print("  Output is not a terminal, so the QR code can't be shown. Using a login code")
+        await sign_in_with_code(client)
         return
     method = ask_choice(
         "Login method (pick QR code if the login code doesn't arrive):",

@@ -1,14 +1,16 @@
 """Tests for setup_wizard module."""
 
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from dotenv import dotenv_values
-from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
+from telethon.errors import ApiIdInvalidError, PasswordHashInvalidError, SessionPasswordNeededError
 
 from src.config_loader import load_config
 from src.setup_wizard import (
+    QR_TIMEOUT,
     ask_phone,
     channel_entries,
     login,
@@ -64,11 +66,10 @@ def test_parse_phone():
 
 
 def fake_client(authorized=False, **attrs):
+    me = SimpleNamespace(bot=False, id=7, first_name="U") if authorized else None
     return SimpleNamespace(
-        connect=AsyncMock(),
-        is_user_authorized=AsyncMock(return_value=authorized),
-        start=AsyncMock(),
-        **attrs,
+        **{"connect": AsyncMock(), "start": AsyncMock(), "get_me": AsyncMock(return_value=me)}
+        | attrs
     )
 
 
@@ -87,6 +88,11 @@ def answers(monkeypatch):
         monkeypatch.setattr("builtins.input", lambda _: next(it))
 
     return feed
+
+
+@pytest.fixture(autouse=True)
+def tty_stdout(monkeypatch):
+    monkeypatch.setattr("src.setup_wizard.stdout_is_tty", lambda: True)
 
 
 @pytest.fixture
@@ -136,6 +142,30 @@ async def test_sign_in_user_reuses_authorized_session(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_sign_in_user_raises_rpc_error_before_prompt(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("must not prompt"))
+    client = fake_client(get_me=AsyncMock(side_effect=ApiIdInvalidError(request=None)))
+
+    with pytest.raises(ApiIdInvalidError):
+        await sign_in_user(client)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_user_uses_login_code_without_tty(monkeypatch, printed_qrs):
+    monkeypatch.setattr("src.setup_wizard.stdout_is_tty", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("must not prompt"))
+    client = fake_client(qr_login=AsyncMock())
+
+    await sign_in_user(client)
+
+    client.start.assert_awaited_once_with(phone=ask_phone)
+    client.qr_login.assert_not_awaited()
+    assert printed_qrs == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_sign_in_user_defaults_to_qr(answers, printed_qrs, capsys):
     qr = fake_qr([None])
     client = fake_client(qr_login=AsyncMock(return_value=qr))
@@ -164,6 +194,7 @@ async def test_sign_in_with_qr_recreates_expired_token(answers, printed_qrs):
     assert qr.recreate.await_count == 2
     assert len(printed_qrs) == 3
     assert qr.wait.await_count == 3
+    assert all(c.kwargs == {"timeout": QR_TIMEOUT} for c in qr.wait.await_args_list)
 
 
 @pytest.mark.unit
@@ -202,13 +233,21 @@ async def test_sign_in_user_login_code_restarts_after_expired_code(answers):
     client.qr_login.assert_not_awaited()
 
 
-@pytest.mark.unit
-def test_print_qr_hides_url(capsys):
-    print_qr("tg://login?token=secret")
+class FakeTty(io.StringIO):
+    def isatty(self):
+        return True
 
-    out = capsys.readouterr().out
-    assert "secret" not in out
-    assert len(out.splitlines()) > 10
+
+@pytest.mark.unit
+def test_print_qr_hides_url():
+    out = FakeTty()
+
+    print_qr("tg://login?token=secret", out)
+
+    text = out.getvalue()
+    assert "secret" not in text
+    assert "\x1b[48;5;232m" in text
+    assert len(text.splitlines()) > 10
 
 
 @pytest.mark.unit
