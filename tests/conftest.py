@@ -10,10 +10,21 @@ from src.config_loader import ChannelConfig, Config, Settings
 
 
 @pytest.fixture(autouse=True)
-def restore_telebrief_propagation():
-    """setup_logging() sets propagate=False; restore it so caplog sees later tests' records."""
+def restore_telebrief_logger():
+    """Undo setup_logging() changes to the shared telebrief logger after each test."""
+    logger = logging.getLogger("telebrief")
+    saved_handlers = logger.handlers[:]
+    saved_level = logger.level
     yield
-    logging.getLogger("telebrief").propagate = True
+    root_handlers = logging.getLogger().handlers
+    for handler in logger.handlers[:]:
+        # pytest also puts its capture handlers on root and removes them itself.
+        if handler in saved_handlers or handler in root_handlers:
+            continue
+        logger.removeHandler(handler)
+        handler.close()
+    logger.setLevel(saved_level)
+    logger.propagate = True
 
 
 @pytest.fixture
