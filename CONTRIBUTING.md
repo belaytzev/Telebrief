@@ -40,24 +40,26 @@ Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; the Docke
 
 ## Tests and checks
 
-CI runs the same checks, so run them all before you push:
+The Makefile runs every tool through `uv run --frozen`, so you only need uv. `make install-dev` does the setup above in one step: it syncs the dev environment and installs the pre-commit hooks.
+
+Run the full check before you push:
 
 ```bash
-# Tests (coverage threshold must stay above the configured minimum)
-uv run pytest tests/ -v
-
-# Type checking
-uv run mypy src/
-
-# Linting
-uv tool run ruff check src/ tests/
-uv run flake8 src/ tests/
-
-# Formatting (CI pins black 24.10.0 — always run before pushing)
-uv run black src/ tests/
+make check
 ```
 
-The Makefile has shortcuts for these: `make test`, `make lint`, `make format`, `make check`.
+`make check` runs `make lint` and then `make test`:
+
+- `make lint` runs black (check only), isort (check only), flake8, mypy, pylint and vulture with the versions from `uv.lock`.
+- `make test` runs pytest with coverage. The coverage threshold in `pytest.ini` must still pass.
+
+Other targets:
+
+- `make format` formats the code with black and isort. CI pins black 24.10.0, so run it before you push.
+- `make test-fast` runs all tests without coverage.
+- `make test-unit` and `make test-integration` run only the tests marked `unit` or `integration`, without coverage.
+
+CI runs the pre-commit hooks with the versions pinned in `.pre-commit-config.yaml`, and they can differ from `uv.lock`. To run the hooks locally, use `uv run pre-commit run --all-files`.
 
 ### Testing conventions
 
@@ -96,7 +98,7 @@ The usual types are `feat`, `fix`, `docs`, `refactor`, `test` and `chore`.
 
 1. Fork the repository and branch off `main`.
 2. Make your changes. Keep each PR about one thing.
-3. Run all the checks locally: tests, mypy, ruff, black and flake8.
+3. Run all the checks locally: `make check`.
 4. Open a PR against `main` and describe what you changed and why.
 5. CI has to pass before review. A maintainer then reviews and merges.
 
