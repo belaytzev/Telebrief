@@ -25,34 +25,34 @@ install-dev:
 	uv run pre-commit install
 
 test:
-	uv run --frozen pytest --cov=src --cov-report=html --cov-report=term-missing -v
+	uv run --frozen --extra dev pytest --cov=src --cov-report=html --cov-report=term-missing -v
 
 test-fast:
-	uv run --frozen pytest -v --no-cov
+	uv run --frozen --extra dev pytest -v --no-cov
 
 test-unit:
-	uv run --frozen pytest -v --no-cov -m unit
+	uv run --frozen --extra dev pytest -v --no-cov -m unit
 
 test-integration:
-	uv run --frozen pytest -v --no-cov -m integration
+	uv run --frozen --extra dev pytest -v --no-cov -m integration
 
 lint:
 	@echo "Running Black..."
-	uv run --frozen black --check src tests
-	@echo "\nRunning isort..."
-	uv run --frozen isort --check-only src tests
-	@echo "\nRunning Flake8..."
-	uv run --frozen flake8 src tests
-	@echo "\nRunning MyPy..."
-	uv run --frozen mypy src
-	@echo "\nRunning Pylint..."
-	uv run --frozen pylint src tests --fail-under=8.0
-	@echo "\nRunning Vulture (unused code detection)..."
-	uv run --frozen vulture src vulture_whitelist.py --min-confidence 80
+	uv run --frozen --extra dev black --check src tests
+	@printf '\nRunning isort...\n'
+	uv run --frozen --extra dev isort --check-only src tests
+	@printf '\nRunning Flake8...\n'
+	uv run --frozen --extra dev flake8 src tests
+	@printf '\nRunning MyPy...\n'
+	uv run --frozen --extra dev mypy src
+	@printf '\nRunning Pylint...\n'
+	uv run --frozen --extra dev pylint src tests --fail-under=8.0
+	@printf '\nRunning Vulture (unused code detection)...\n'
+	uv run --frozen --extra dev vulture src vulture_whitelist.py --min-confidence 80
 
 format:
-	uv run --frozen black src tests
-	uv run --frozen isort src tests
+	uv run --frozen --extra dev black src tests
+	uv run --frozen --extra dev isort src tests
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
@@ -69,7 +69,7 @@ run:
 	uv run --frozen python main.py
 
 pre-commit:
-	uv run --frozen pre-commit install
+	uv run --frozen --extra dev pre-commit install
 	@echo "Pre-commit hooks installed!"
 
 check: lint test

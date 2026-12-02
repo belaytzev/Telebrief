@@ -40,7 +40,7 @@ Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; the Docke
 
 ## Tests and checks
 
-The Makefile runs every tool through `uv run --frozen`, so you only need uv. `make install-dev` does the setup above in one step: it syncs the dev environment and installs the pre-commit hooks.
+The targets for tests, linters, formatting and pre-commit run their tools through `uv run --frozen --extra dev`, and `make run` uses `uv run --frozen`. You only need uv. `make install-dev` does the uv and pre-commit steps above in one step. You still copy `config.yaml` and `.env` yourself.
 
 Run the full check before you push:
 
@@ -48,7 +48,7 @@ Run the full check before you push:
 make check
 ```
 
-`make check` runs `make lint` and then `make test`:
+`make check` runs `make lint` and `make test`:
 
 - `make lint` runs black (check only), isort (check only), flake8, mypy, pylint and vulture with the versions from `uv.lock`.
 - `make test` runs pytest with coverage. The coverage threshold in `pytest.ini` must still pass.
