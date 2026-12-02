@@ -509,11 +509,11 @@ async def test_openai_provider_falls_back_to_max_tokens_after_reasoning_effort_r
         assert third_call_kwargs["max_tokens"] == 500
 
 
-def _param_error(param: str):
+def _param_error(param: str, code: str = "unsupported_value"):
     import httpx
     from openai import BadRequestError
 
-    body = {"message": f"Unsupported value: '{param}'", "param": param, "code": "unsupported_value"}
+    body = {"message": f"{code}: '{param}'", "param": param, "code": code}
     return BadRequestError(
         message=body["message"],
         response=httpx.Response(
@@ -585,6 +585,58 @@ async def test_openai_provider_chains_param_drops(mock_logger):
         last_kwargs = provider.client.chat.completions.create.call_args_list[2][1]
         assert "temperature" not in last_kwargs
         assert last_kwargs["max_tokens"] == 300
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_provider_remembers_rejected_parameters_per_model(mock_logger: MagicMock):
+    """Reuse successful fallbacks without dropping other models' or values' parameters."""
+    with patch("src.ai_providers.AsyncOpenAI"):
+        provider = OpenAIProvider(api_key="sk-test", logger=mock_logger)
+        completion = _ok_response("done")
+        create = AsyncMock(
+            side_effect=[
+                _param_error("temperature"),
+                _param_error("max_completion_tokens", code="unsupported_parameter"),
+                _param_error("reasoning_effort", code="unsupported_parameter"),
+                completion,
+                completion,
+                completion,
+                completion,
+            ]
+        )
+        provider.client.chat.completions.create = create
+        messages = [{"role": "user", "content": "Hello"}]
+
+        await provider.chat_completion(messages, "model-a", 0.1, 300, reasoning_effort="low")
+        assert create.await_count == 4
+
+        await provider.chat_completion(messages, "model-a", 0.1, 500, reasoning_effort="low")
+        assert create.await_count == 5
+        assert create.await_args.kwargs == {
+            "model": "model-a",
+            "messages": messages,
+            "max_tokens": 500,
+        }
+
+        await provider.chat_completion(messages, "model-b", 0.1, 500, reasoning_effort="low")
+        assert create.await_count == 6
+        assert create.await_args.kwargs == {
+            "model": "model-b",
+            "messages": messages,
+            "temperature": 0.1,
+            "max_completion_tokens": 500,
+            "reasoning_effort": "low",
+        }
+
+        await provider.chat_completion(messages, "model-a", 1.0, 500)
+        assert create.await_count == 7
+        assert create.await_args.kwargs == {
+            "model": "model-a",
+            "messages": messages,
+            "temperature": 1.0,
+            "max_tokens": 500,
+        }
 
 
 @pytest.mark.unit

@@ -70,6 +70,8 @@ class OpenAIProvider(AIProvider):
             timeout=OpenAITimeout(timeout, connect=min(10.0, float(timeout))),
         )
         self.logger = logger
+        # A None value records rejection of the parameter itself, regardless of its value.
+        self._rejected_params: dict[str, set[tuple[str, str | float | int | None]]] = {}
 
     async def chat_completion(  # pylint: disable=too-many-positional-arguments
         self,
@@ -87,6 +89,7 @@ class OpenAIProvider(AIProvider):
         }
         if reasoning_effort is not None:
             create_kwargs["reasoning_effort"] = reasoning_effort
+        self._apply_cached_param_fallbacks(model, create_kwargs)
 
         try:
             response = await self.client.chat.completions.create(**create_kwargs)
@@ -137,7 +140,23 @@ class OpenAIProvider(AIProvider):
             )
         return text
 
-    # ponytail: extra 400 round trip per call, cache rejected params per model if latency matters
+    def _apply_cached_param_fallbacks(self, model: str, create_kwargs: dict[str, Any]) -> None:
+        """Apply previously confirmed fallbacks for this model."""
+        rejected = self._rejected_params.get(model, ())
+        for param in _RETRYABLE_PARAMS:
+            if param in create_kwargs and (
+                (param, None) in rejected or (param, create_kwargs[param]) in rejected
+            ):
+                self._apply_param_fallback(create_kwargs, param)
+
+    @staticmethod
+    def _apply_param_fallback(create_kwargs: dict[str, Any], param: str) -> Any:
+        """Remove a rejected parameter, preserving the token budget under its legacy name."""
+        value = create_kwargs.pop(param)
+        if param == "max_completion_tokens":
+            create_kwargs["max_tokens"] = value
+        return value
+
     async def _handle_bad_request(
         self, create_kwargs: Dict[str, Any], exc: OpenAIBadRequestError
     ) -> Any:
@@ -152,15 +171,21 @@ class OpenAIProvider(AIProvider):
         if param not in _RETRYABLE_PARAMS or param not in create_kwargs:
             raise exc
 
-        value = create_kwargs.pop(param)
-        if param == "max_completion_tokens":
-            create_kwargs["max_tokens"] = value
+        value = self._apply_param_fallback(create_kwargs, param)
         self.logger.debug("%s=%r rejected by model, retrying without it: %s", param, value, exc)
 
         try:
-            return await self.client.chat.completions.create(**create_kwargs)
+            response = await self.client.chat.completions.create(**create_kwargs)
         except OpenAIBadRequestError as retry_exc:
-            return await self._handle_bad_request(create_kwargs, retry_exc)
+            response = await self._handle_bad_request(create_kwargs, retry_exc)
+
+        # A parameter-less error can trigger the legacy retry but cannot confirm a rejection.
+        if exc.param is not None and exc.code in ("unsupported_parameter", "unsupported_value"):
+            rejected_value = value if exc.code == "unsupported_value" else None
+            self._rejected_params.setdefault(create_kwargs["model"], set()).add(
+                (param, rejected_value)
+            )
+        return response
 
 
 class OllamaProvider(AIProvider):
