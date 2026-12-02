@@ -102,7 +102,7 @@ settings:
                           #      - Russian/Cyrillic text: ~2-3 chars/token
                           #      - Mixed/CJK text:       ~1.5-2 chars/token
                           #   5. Each message is cut to 500 characters. With max_messages_per_channel: 500,
-                          #      a channel rarely exceeds ~300,000 chars, so a higher limit gains nothing.
+                          #      a channel rarely exceeds ~300,000 chars.
                           #
                           # Example for gpt-4o-mini (128K context, 16K max output):
                           #   (128000 - 16000 - 2000) * 2.5 = 275,000 chars (aggressive)
