@@ -79,8 +79,10 @@ class TelebriefApp:
             print(f"❌ Configuration error: {e}")
             print("\nPlease ensure:")
             print("1. config.yaml exists and is properly configured")
-            print("2. .env file exists with required API credentials")
-            print("\nSee .env.example and SPECIFICATION.md for details.")
+            print("2. config.yaml has all required settings")
+            print("\nRun `python main.py init` to create it with the setup wizard,")
+            print("or copy config.yaml.example and .env.example and edit them.")
+            print("See README.md for details.")
             return False
 
         except ValueError as e:
