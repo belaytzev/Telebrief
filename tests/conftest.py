@@ -18,7 +18,8 @@ def restore_telebrief_logger():
     yield
     root_handlers = logging.getLogger().handlers
     for handler in logger.handlers[:]:
-        # pytest also puts its capture handlers on root and removes them itself.
+        # In teardown pytest adds its capture handlers to non-propagating loggers
+        # and to root, and removes them itself.
         if handler in saved_handlers or handler in root_handlers:
             continue
         logger.removeHandler(handler)
