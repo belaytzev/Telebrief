@@ -5,15 +5,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 from dotenv import dotenv_values
+from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
 
 from src.config_loader import load_config
 from src.setup_wizard import (
+    ask_phone,
     channel_entries,
     login,
     parse_phone,
     parse_selection,
     parse_time,
     parse_timezone,
+    print_qr,
     render_files,
     sign_in_user,
     write_files,
@@ -60,15 +63,48 @@ def test_parse_phone():
         parse_phone("call me")
 
 
+def fake_client(authorized=False, **attrs):
+    return SimpleNamespace(
+        connect=AsyncMock(),
+        is_user_authorized=AsyncMock(return_value=authorized),
+        start=AsyncMock(),
+        **attrs,
+    )
+
+
+def fake_qr(wait_effects):
+    return SimpleNamespace(
+        url="tg://login?token=secret",
+        wait=AsyncMock(side_effect=wait_effects),
+        recreate=AsyncMock(),
+    )
+
+
+@pytest.fixture
+def answers(monkeypatch):
+    def feed(*values):
+        it = iter(values)
+        monkeypatch.setattr("builtins.input", lambda _: next(it))
+
+    return feed
+
+
+@pytest.fixture
+def printed_qrs(monkeypatch):
+    urls = []
+    monkeypatch.setattr("src.setup_wizard.print_qr", urls.append)
+    return urls
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_login_logs_out_bot_session(tmp_path, monkeypatch):
+async def test_login_logs_out_bot_session(tmp_path, monkeypatch, answers):
     clients = []
 
     def make_client(*_args):
         is_bot = not clients
-        client = SimpleNamespace(
-            start=AsyncMock(),
+        client = fake_client(
+            authorized=True,
             get_me=AsyncMock(return_value=SimpleNamespace(bot=is_bot, id=7, first_name="U")),
             log_out=AsyncMock(),
         )
@@ -76,8 +112,7 @@ async def test_login_logs_out_bot_session(tmp_path, monkeypatch):
         return client
 
     monkeypatch.setattr("src.setup_wizard.TelegramClient", make_client)
-    answers = iter(["12345", "hash"])
-    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    answers("12345", "hash")
 
     client, env, user_id = await login(tmp_path / "user")
 
@@ -90,18 +125,90 @@ async def test_login_logs_out_bot_session(tmp_path, monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_sign_in_user_restarts_after_expired_code():
-    start = AsyncMock(
-        side_effect=[
-            ValueError("You also need to provide a phone_code_hash."),
-            RuntimeError("3 consecutive sign-in attempts failed. Aborting"),
-            None,
-        ]
-    )
+async def test_sign_in_user_reuses_authorized_session(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("must not prompt"))
+    client = fake_client(authorized=True)
 
-    await sign_in_user(SimpleNamespace(start=start))
+    await sign_in_user(client)
 
-    assert start.await_count == 3
+    client.start.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_user_defaults_to_qr(answers, printed_qrs, capsys):
+    qr = fake_qr([None])
+    client = fake_client(qr_login=AsyncMock(return_value=qr))
+    answers("")
+
+    await sign_in_user(client)
+
+    out = capsys.readouterr().out
+    assert "1. QR code" in out and "2. Login code" in out
+    assert "Settings → Devices → Link Desktop Device" in out
+    assert "tg://" not in out
+    assert printed_qrs == [qr.url]
+    qr.wait.assert_awaited_once()
+    client.start.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_with_qr_recreates_expired_token(answers, printed_qrs):
+    qr = fake_qr([TimeoutError(), TimeoutError(), None])
+    client = fake_client(qr_login=AsyncMock(return_value=qr))
+    answers("1")
+
+    await sign_in_user(client)
+
+    assert qr.recreate.await_count == 2
+    assert len(printed_qrs) == 3
+    assert qr.wait.await_count == 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_with_qr_asks_2fa_password(answers, printed_qrs, monkeypatch):
+    qr = fake_qr([SessionPasswordNeededError(request=None)])
+    sign_in = AsyncMock(side_effect=[PasswordHashInvalidError(request=None), None])
+    client = fake_client(qr_login=AsyncMock(return_value=qr), sign_in=sign_in)
+    answers("1")
+    passwords = iter(["", "wrong", "right"])
+    monkeypatch.setattr("src.setup_wizard.getpass", lambda _: next(passwords))
+
+    await sign_in_user(client)
+
+    assert [c.kwargs for c in sign_in.await_args_list] == [
+        {"password": "wrong"},
+        {"password": "right"},
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_user_login_code_restarts_after_expired_code(answers):
+    client = fake_client(qr_login=AsyncMock())
+    client.start.side_effect = [
+        ValueError("You also need to provide a phone_code_hash."),
+        RuntimeError("3 consecutive sign-in attempts failed. Aborting"),
+        None,
+    ]
+    answers("2")
+
+    await sign_in_user(client)
+
+    assert client.start.await_count == 3
+    assert client.start.await_args.kwargs == {"phone": ask_phone}
+    client.qr_login.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_print_qr_hides_url(capsys):
+    print_qr("tg://login?token=secret")
+
+    out = capsys.readouterr().out
+    assert "secret" not in out
+    assert len(out.splitlines()) > 10
 
 
 @pytest.mark.unit

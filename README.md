@@ -31,6 +31,7 @@
 - [Extensibility](#extensibility): [filters](#filters), [prompts](#prompts), [group binding](#group-binding), [storage queries](#storage-queries)
 - [MCP server](#mcp-server): [enabling](#enabling-it), [stdio mode](#stdio-mode), [tools](#tools), [single channel](#reading-a-single-channel), [searching](#searching), [security](#security)
 - [Development and testing](#development-and-testing)
+- [Troubleshooting](#troubleshooting): [login code doesn't arrive](#the-login-code-doesnt-arrive)
 - [FAQ](#faq)
 - [Contributing](#contributing) · [License](#license) · [Credits](#credits)
 
@@ -79,7 +80,7 @@ docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD":/setup \
   ghcr.io/belaytzev/telebrief python main.py init /setup
 ```
 
-The wizard logs into your Telegram account (phone, code, 2FA), checks the bot token, lets you pick channels from your dialogs by number, and writes `.env`, `config.yaml`, `docker-compose.yml` and `sessions/user.session`. It takes your user ID from the login.
+The wizard logs into your Telegram account (QR code or login code, then 2FA), checks the bot token, lets you pick channels from your dialogs by number, and writes `.env`, `config.yaml`, `docker-compose.yml` and `sessions/user.session`. It takes your user ID from the login.
 
 Then press **Start** in your bot's chat and launch the service:
 
@@ -519,6 +520,23 @@ uv sync --extra dev
 uv run pytest tests/ -v
 uv run mypy src/
 ```
+
+## Troubleshooting
+
+### The login code doesn't arrive
+
+Sometimes Telegram doesn't send the login code to a third-party client such as Telebrief ([Telethon#4730](https://github.com/LonamiWebs/Telethon/issues/4730)). Log in with a QR code instead:
+
+1. Run the wizard again. At the `Login method` prompt, pick `1. QR code` (the default).
+2. On your phone, open the Telegram mobile app and go to **Settings → Devices → Link Desktop Device**.
+3. Scan the QR code in the terminal. Telegram Desktop and Telegram Web can't scan it.
+4. If your account has two-step verification, enter your cloud password when the wizard asks for it.
+
+The QR code expires after about 30 seconds. The wizard then prints a new one, so scan the latest code. Press Ctrl+C to stop.
+
+Before you switch to QR, check where the code went. Telegram sends it to the `Telegram` chat in your other logged-in apps first, and sends an SMS only when it can't do that.
+
+`python -m src.collector` offers the same choice when you create the session without the wizard.
 
 ## FAQ
 
