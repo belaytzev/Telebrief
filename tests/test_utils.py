@@ -108,12 +108,9 @@ def test_setup_logging_info_level(tmp_path):
 
 
 @pytest.mark.unit
-def test_setup_logging_does_not_propagate_to_root(tmp_path):
+def test_setup_logging_does_not_propagate_to_root(tmp_path, monkeypatch):
     """Test that logger returned by setup_logging does not propagate to root."""
-    import os
-
-    original_dir = os.getcwd()
-    os.chdir(tmp_path)
+    monkeypatch.chdir(tmp_path)
 
     root_handler = logging.Handler()
     root_records: list[logging.LogRecord] = []
@@ -130,7 +127,6 @@ def test_setup_logging_does_not_propagate_to_root(tmp_path):
         assert len(root_records) == 0
     finally:
         root_logger.removeHandler(root_handler)
-        os.chdir(original_dir)
 
 
 @pytest.mark.unit
