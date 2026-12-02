@@ -526,15 +526,36 @@ class TestExtractBulletsFromChannel:
         assert result[0].source_url == "https://t.me/technews"
 
     @pytest.mark.asyncio
-    async def test_empty_summary_skips_ai_call(self, grouper):
-        """Empty/whitespace-only summary returns [] without calling AI."""
+    async def test_empty_summary_skips_ai_call(self, grouper, mock_logger):
+        """Empty/whitespace-only summary returns None and logs why, without calling AI."""
         result = await grouper._extract_bullets_from_channel(
             channel_name="Empty",
             summary="   \n  ",
             source_url="",
         )
-        assert result == []
+        assert result is None
         grouper.provider.chat_completion.assert_not_called()
+        assert _logged(mock_logger.info) == [
+            "No bullets extracted from Empty (summary empty after noise stripping)"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_partially_malformed_response_keeps_valid_items(self, grouper, mock_logger):
+        """Valid items survive next to malformed ones, and the drop is logged at INFO."""
+        grouper.provider.chat_completion.return_value = json.dumps(
+            [{"point": _CH2_BULLET}, {"point": None}, {"text": "no point key"}]
+        )
+
+        result = await grouper._extract_bullets_from_channel(
+            channel_name="Mixed", summary="- news", source_url=""
+        )
+
+        assert result is not None
+        assert [b.point for b in result] == [_CH2_BULLET]
+        assert _logged(mock_logger.info) == [
+            "Extractor for Mixed returned 2 item(s) without a usable 'point'"
+        ]
+        assert mock_logger.warning.call_args_list == []
 
 
 class TestExtractAllBullets:
@@ -588,8 +609,9 @@ class TestExtractAllBullets:
             "not json at all",
             json.dumps({"point": "dict instead of list"}),
             json.dumps([{"text": "no point key"}, "bare string"]),
+            json.dumps([{"point": ""}, {"point": None}, {"point": "   "}]),
         ],
-        ids=["json-parse-failure", "non-list", "items-without-point"],
+        ids=["json-parse-failure", "non-list", "items-without-point", "empty-or-null-point"],
     )
     async def test_unusable_response_excluded_from_counts(self, grouper, response):
         """Unusable extractor output is a failure, not a channel with 0 bullets."""
@@ -701,21 +723,39 @@ def _provider_by_channel(extractor_replies: dict, classifier_reply: dict):
 
 
 def _logged(method) -> list[str]:
-    return [c.args[0] % c.args[1:] for c in method.call_args_list]
+    return [
+        c.args[0] % c.args[1:] if len(c.args) > 1 else str(c.args[0]) for c in method.call_args_list
+    ]
 
 
 class TestGrouperMissingChannelWarning:
     """Tests for the reason given when input channels are missing from grouped output."""
 
-    async def _run(self, grouper, extractor_replies, classifier_reply):
+    async def _run(self, grouper, extractor_replies, classifier_reply, summaries=None):
         grouper.provider.chat_completion.side_effect = _provider_by_channel(
             extractor_replies, classifier_reply
         )
         with patch.object(
             grouper, "_warn_missing_channels", wraps=grouper._warn_missing_channels
         ) as spy:
-            await grouper.group_summaries(_SUMMARIES)
+            await grouper.group_summaries(summaries or _SUMMARIES)
         spy.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_summary_empty_after_noise_stripping_logs_own_info(self, grouper, mock_logger):
+        """A channel skipped before the extractor call says so, not 'no usable bullets returned'."""
+        await self._run(
+            grouper,
+            {"Ch1": json.dumps([{"point": _CH1_BULLET}])},
+            {"Events": [{"point": _CH1_BULLET, "source": "Ch1"}]},
+            summaries={"Ch1": "- events summary", "Ch2": "🚀 Recap\n📎 Also: minor stuff"},
+        )
+
+        info = _logged(mock_logger.info)
+        assert "No bullets extracted from Ch2 (summary empty after noise stripping)" in info
+        assert not any("no usable bullets returned" in m for m in info)
+        assert mock_logger.warning.call_args_list == []
+        assert grouper.provider.chat_completion.call_count == 2
 
     @pytest.mark.asyncio
     async def test_no_warning_when_all_channels_represented(self, grouper, mock_logger):
@@ -796,9 +836,16 @@ class TestGrouperMissingChannelWarning:
             "not json at all",
             json.dumps({"point": "dict instead of list"}),
             json.dumps([{"text": "no point key"}, "bare string"]),
+            json.dumps([{"point": ""}, {"point": None}]),
             RuntimeError("API down"),
         ],
-        ids=["json-parse-failure", "non-list", "items-without-point", "extractor-exception"],
+        ids=[
+            "json-parse-failure",
+            "non-list",
+            "items-without-point",
+            "empty-or-null-point",
+            "extractor-exception",
+        ],
     )
     async def test_extractor_failure_not_reported_as_empty_or_missing(
         self, grouper, mock_logger, ch2_reply

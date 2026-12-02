@@ -305,10 +305,15 @@ class DigestGrouper:
     ) -> Optional[List[ExtractedBullet]]:
         """Pass 2a per-channel: AI call returning extracted bullets for one channel.
 
-        Returns None when the extractor response is unusable (already logged).
+        Returns None, after logging the reason, when the summary is empty after
+        noise stripping or the extractor response is unusable.
         """
         if not _strip_channel_summary_noise(summary).strip():
-            return []
+            self.logger.info(
+                "No bullets extracted from %s (summary empty after noise stripping)",
+                channel_name,
+            )
+            return None
         messages = self._build_extractor_prompt(channel_name, summary)
         response = await self.provider.chat_completion(
             messages=messages,
@@ -338,10 +343,11 @@ class DigestGrouper:
         result: List[ExtractedBullet] = []
         malformed = 0
         for item in data:
-            if isinstance(item, dict) and "point" in item:
+            point = item.get("point") if isinstance(item, dict) else None
+            if isinstance(point, str) and point.strip():
                 result.append(
                     ExtractedBullet(
-                        point=str(item["point"]),
+                        point=point,
                         source=channel_name,
                         source_url=source_url,
                     )
@@ -349,8 +355,11 @@ class DigestGrouper:
             else:
                 malformed += 1
         if malformed:
-            self.logger.warning(
-                "Extractor for %s returned %d item(s) without 'point'", channel_name, malformed
+            log = self.logger.info if result else self.logger.warning
+            log(
+                "Extractor for %s returned %d item(s) without a usable 'point'",
+                channel_name,
+                malformed,
             )
             if not result:
                 return None
@@ -363,8 +372,8 @@ class DigestGrouper:
     ) -> tuple[List[ExtractedBullet], Dict[str, int]]:
         """Run Pass 2a in parallel across channels, bounded by a semaphore.
 
-        Returns (bullets, per-channel bullet counts). Channels whose extraction
-        failed are absent from the counts.
+        Returns (bullets, per-channel bullet counts). Channels skipped for an
+        empty summary or whose extraction failed are absent from the counts.
         """
         sem = asyncio.Semaphore(_EXTRACTOR_CONCURRENCY)
 
@@ -513,8 +522,7 @@ class DigestGrouper:
 
         Channels the extractor returned nothing for get an INFO line. Channels that
         had bullets but lost them later get a WARNING with per-stage counts.
-        Channels whose extraction failed are not in extracted_counts and were
-        already logged by the extractor.
+        Channels absent from extracted_counts were already logged by the extractor.
         """
         output_sources: set[str] = set()
         for pts in result.values():
