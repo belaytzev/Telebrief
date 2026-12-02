@@ -20,6 +20,7 @@ import html
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -301,8 +302,11 @@ class DigestGrouper:
 
     async def _extract_bullets_from_channel(
         self, channel_name: str, summary: str, source_url: str
-    ) -> List[ExtractedBullet]:
-        """Pass 2a per-channel: AI call returning extracted bullets for one channel."""
+    ) -> Optional[List[ExtractedBullet]]:
+        """Pass 2a per-channel: AI call returning extracted bullets for one channel.
+
+        Returns None when the extractor response is unusable (already logged).
+        """
         if not _strip_channel_summary_noise(summary).strip():
             return []
         messages = self._build_extractor_prompt(channel_name, summary)
@@ -316,19 +320,23 @@ class DigestGrouper:
 
     def _parse_extracted_response(
         self, response: str, channel_name: str, source_url: str
-    ) -> List[ExtractedBullet]:
-        """Parse extractor JSON array into ExtractedBullet objects."""
+    ) -> Optional[List[ExtractedBullet]]:
+        """Parse extractor JSON array into ExtractedBullet objects.
+
+        Returns [] for a valid empty array and None when the response is unusable.
+        """
         cleaned = re.sub(r"^```(?:json)?\s*\n?", "", response.strip())
         cleaned = re.sub(r"\n?```\s*$", "", cleaned)
         try:
             data = json.loads(cleaned)
         except json.JSONDecodeError as exc:
             self.logger.warning("Extractor JSON parse failed for %s: %s", channel_name, exc)
-            return []
+            return None
         if not isinstance(data, list):
             self.logger.warning("Extractor for %s returned non-list", channel_name)
-            return []
+            return None
         result: List[ExtractedBullet] = []
+        malformed = 0
         for item in data:
             if isinstance(item, dict) and "point" in item:
                 result.append(
@@ -338,17 +346,29 @@ class DigestGrouper:
                         source_url=source_url,
                     )
                 )
+            else:
+                malformed += 1
+        if malformed:
+            self.logger.warning(
+                "Extractor for %s returned %d item(s) without 'point'", channel_name, malformed
+            )
+            if not result:
+                return None
         return result
 
     async def _extract_all_bullets(
         self,
         channel_summaries: Dict[str, str],
         channel_urls: Dict[str, str],
-    ) -> List[ExtractedBullet]:
-        """Run Pass 2a in parallel across channels, bounded by a semaphore."""
+    ) -> tuple[List[ExtractedBullet], Dict[str, int]]:
+        """Run Pass 2a in parallel across channels, bounded by a semaphore.
+
+        Returns (bullets, per-channel bullet counts). Channels whose extraction
+        failed are absent from the counts.
+        """
         sem = asyncio.Semaphore(_EXTRACTOR_CONCURRENCY)
 
-        async def _run(name: str, summary: str) -> List[ExtractedBullet]:
+        async def _run(name: str, summary: str) -> Optional[List[ExtractedBullet]]:
             async with sem:
                 return await self._extract_bullets_from_channel(
                     channel_name=name,
@@ -362,12 +382,16 @@ class DigestGrouper:
             return_exceptions=True,
         )
         bullets: List[ExtractedBullet] = []
+        counts: Dict[str, int] = {}
         for name, res in zip(names, results):
             if isinstance(res, BaseException):
                 self.logger.error("Extractor failed for %s: %s", name, res)
                 continue
+            if res is None:
+                continue
+            counts[name] = len(res)
             bullets.extend(res)
-        return bullets
+        return bullets, counts
 
     async def _classify_bullets(
         self,
@@ -482,9 +506,16 @@ class DigestGrouper:
     def _warn_missing_channels(
         self,
         result: Dict[str, List[GroupedPoint]],
-        input_channels: set[str],
+        extracted_counts: Dict[str, int],
+        quality_gate_counts: Dict[str, int],
     ) -> None:
-        """Log a warning if any input channel produced no bullets in the final output."""
+        """Explain why input channels are absent from the grouped output.
+
+        Channels the extractor returned nothing for get an INFO line. Channels that
+        had bullets but lost them later get a WARNING with per-stage counts.
+        Channels whose extraction failed are not in extracted_counts and were
+        already logged by the extractor.
+        """
         output_sources: set[str] = set()
         for pts in result.values():
             for pt in pts:
@@ -492,11 +523,22 @@ class DigestGrouper:
                     name = s.strip()
                     if name:
                         output_sources.add(name)
-        missing = input_channels - output_sources
-        if missing:
+        missing = sorted(set(extracted_counts) - output_sources)
+        empty = [name for name in missing if extracted_counts[name] == 0]
+        lost = [name for name in missing if extracted_counts[name] > 0]
+        if empty:
+            self.logger.info(
+                "No bullets extracted from %s (no usable bullets returned)",
+                ", ".join(empty),
+            )
+        if lost:
             self.logger.warning(
                 "Input channels missing from grouped output: %s",
-                ", ".join(sorted(missing)),
+                ", ".join(
+                    f"{name} (extracted {extracted_counts[name]}, "
+                    f"after quality gate {quality_gate_counts.get(name, 0)})"
+                    for name in lost
+                ),
             )
 
     async def group_summaries(
@@ -524,11 +566,12 @@ class DigestGrouper:
             len(channel_summaries),
             _EXTRACTOR_CONCURRENCY,
         )
-        extracted = await self._extract_all_bullets(channel_summaries, urls)
+        extracted, extracted_counts = await self._extract_all_bullets(channel_summaries, urls)
         self.logger.info("Extracted %d bullets total", len(extracted))
 
         before_qg = len(extracted)
         extracted = _quality_gate_filter(extracted)
+        quality_gate_counts = dict(Counter(b.source for b in extracted))
         if len(extracted) < before_qg:
             self.logger.info(
                 "QUALITY GATE: %d → %d bullets (dropped %d low-signal)",
@@ -555,7 +598,7 @@ class DigestGrouper:
             raise
 
         if result:
-            self._warn_missing_channels(result, set(channel_summaries.keys()))
+            self._warn_missing_channels(result, extracted_counts, quality_gate_counts)
         else:
             self.logger.warning("Classifier returned no groups, falling back to 'Other' group")
             result = self._build_fallback_group(channel_summaries, urls)
