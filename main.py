@@ -79,7 +79,7 @@ class TelebriefApp:
             print(f"❌ Configuration error: {e}")
             print("\nPlease ensure:")
             print("1. config.yaml exists and is properly configured")
-            print("2. config.yaml has all required settings")
+            print("2. you run Telebrief from the directory that contains config.yaml")
             print("\nRun `python main.py init` to create it with the setup wizard,")
             print("or copy config.yaml.example and .env.example and edit them.")
             print("See README.md for details.")
