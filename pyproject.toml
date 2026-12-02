@@ -84,6 +84,7 @@ module = [
     "telethon.*",
     "telegram.*",
     "qrcode",
+    "colorama",
     "apscheduler.*",
     "asyncpg",
     "asyncpg.*",
