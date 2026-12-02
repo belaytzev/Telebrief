@@ -35,7 +35,7 @@ Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; the Docke
 > **macOS:** the `markdownlint` pre-commit hook needs Ruby 3.1 or newer, and macOS ships 2.6. Skip the hook locally and let CI run it:
 >
 > ```bash
-> SKIP=markdownlint uv run pre-commit run --all-files
+> SKIP=markdownlint uv run --frozen --extra dev pre-commit run --all-files
 > ```
 
 ## Tests and checks
@@ -59,7 +59,7 @@ Other targets:
 - `make test-fast` runs all tests without coverage.
 - `make test-unit` and `make test-integration` run only the tests marked `unit` or `integration`, without coverage.
 
-CI runs the pre-commit hooks with the versions pinned in `.pre-commit-config.yaml`, and they can differ from `uv.lock`. To run the hooks locally, use `uv run pre-commit run --all-files`.
+CI runs the pre-commit hooks with the versions pinned in `.pre-commit-config.yaml`, and they can differ from `uv.lock`. To run the hooks locally, use `uv run --frozen --extra dev pre-commit run --all-files`.
 
 ### Testing conventions
 
