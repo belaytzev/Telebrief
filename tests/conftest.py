@@ -1,11 +1,19 @@
 """Pytest configuration and fixtures."""
 
+import logging
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
 
 from src.config_loader import ChannelConfig, Config, Settings
+
+
+@pytest.fixture(autouse=True)
+def restore_telebrief_propagation():
+    """setup_logging() sets propagate=False; restore it so caplog sees later tests' records."""
+    yield
+    logging.getLogger("telebrief").propagate = True
 
 
 @pytest.fixture
