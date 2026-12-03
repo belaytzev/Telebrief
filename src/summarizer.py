@@ -23,6 +23,7 @@ _SUMMARY_CONCURRENCY = 10
 _URL_SPAN_RE = re.compile(r"https?://[^\s\]]+")
 _LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*(?:\](?:\([^)\n]*\)?)?)?")
 _POINT_LINE_RE = re.compile(r"^\s*(?:[1-9]️?⃣|•)")
+_SECTION_HEADER_TAIL_RE = re.compile(r"(?:^|\n)[ \t]*(?:📌|📎)[^\n]*:\s*$")
 _HAS_URL_RE = re.compile(r"https?://")
 
 
@@ -365,7 +366,9 @@ Messages (total: {actual_count}):
             return any(start < end < stop for start, stop in links)
 
         def line_end(end: int) -> bool:
-            return (end < len(text) and text[end] == "\n") or end in marker_ends
+            if not ((end < len(text) and text[end] == "\n") or end in marker_ends):
+                return False
+            return not _SECTION_HEADER_TAIL_RE.search(text[:end])
 
         def sentence_end(end: int) -> bool:
             nxt = text[end] if end < len(text) else ""

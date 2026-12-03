@@ -1031,14 +1031,37 @@ class TestClassifierMessageUrls:
         assert news.message_urls == ["u-rate"]
         assert mock_logger.warning.call_args_list == []
 
-    async def test_id_with_rewritten_text_keeps_id_and_warns(self, grouper, mock_logger):
+    async def test_rewritten_text_keeps_id_and_logs_one_line(self, grouper, mock_logger):
         result = await self._classify(
-            grouper, {"Events": [{"id": "b1", "point": "paraphrased launch", "source": _ORBIT}]}
+            grouper,
+            {
+                "Events": [
+                    {"id": "b1", "point": "paraphrased launch", "source": _ORBIT},
+                    {"id": "b2", "point": "translated launch", "source": _LUMEN},
+                ]
+            },
         )
-        assert result["Events"][0].message_urls == [f"{_ORBIT_URL}/101"]
-        assert _logged(mock_logger.warning) == [
-            "Classifier item b1: text matches no input bullet, kept the id match"
+        assert [p.message_urls for p in result["Events"]] == [
+            [f"{_ORBIT_URL}/101"],
+            [f"{_LUMEN_URL}/55"],
         ]
+        assert mock_logger.warning.call_args_list == []
+        assert _logged(mock_logger.info) == [
+            "Classifier rewrote the text of 2 bullet(s); kept them by id"
+        ]
+
+    async def test_point_with_only_a_link_and_no_id_is_malformed(self, grouper, mock_logger):
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [
+                    {"point": f"[→ {_ORBIT_URL}/101]", "source": _ORBIT},
+                    {"id": "b1", "point": _LAUNCH, "source": _ORBIT},
+                ]
+            },
+        )
+        assert [p.point for p in result["Events"]] == [_LAUNCH]
+        assert _logged(mock_logger.warning) == ["Dropped 1 malformed item(s) from group 'Events'"]
 
     async def test_unmatched_point_falls_back_to_channel_url(self, grouper):
         result = await self._classify(

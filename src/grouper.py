@@ -232,6 +232,7 @@ class _BulletIndex:
 
     def __init__(self, bullets: List[ExtractedBullet]):
         self.by_id = _bullet_ids(bullets)
+        self.rewritten_kept = 0
         self._by_text: Dict[str, List[ExtractedBullet]] = {}
         for b in bullets:
             self._by_text.setdefault(_normalize_point(b.point), []).append(b)
@@ -504,7 +505,10 @@ class DigestGrouper:
         item_id = str(item.get("id", ""))
         bullet = index.by_id.get(item_id)
         src = str(item.get("source", ""))
-        point_text, marker_urls = _split_links(str(item.get("point", "")))
+        raw_point = item.get("point")
+        point_text, marker_urls = (
+            _split_links(raw_point) if isinstance(raw_point, str) else ("", [])
+        )
         if point_text and (
             bullet is None or _normalize_point(point_text) != _normalize_point(bullet.point)
         ):
@@ -512,7 +516,8 @@ class DigestGrouper:
             if by_text is not None:
                 bullet = by_text
             elif bullet is not None:
-                self.logger.warning(
+                index.rewritten_kept += 1
+                self.logger.debug(
                     "Classifier item %s: text matches no input bullet, kept the id match",
                     item_id,
                 )
@@ -523,7 +528,7 @@ class DigestGrouper:
                 source_url=bullet.source_url or urls.get(bullet.source, ""),
                 message_urls=list(bullet.message_urls),
             )
-        if "point" not in item:
+        if not point_text:
             return None
         return GroupedPoint(
             point=point_text,
@@ -611,6 +616,11 @@ class DigestGrouper:
                 self.logger.info(
                     "Dropped %d duplicate bullet(s) during deterministic dedup",
                     total_dedup_dropped,
+                )
+            if index.rewritten_kept:
+                self.logger.info(
+                    "Classifier rewrote the text of %d bullet(s); kept them by id",
+                    index.rewritten_kept,
                 )
             return result
 

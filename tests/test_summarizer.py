@@ -934,6 +934,17 @@ def test_truncation_short_line_end_loses_to_sentence_end():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("header", ["📎 Also:", "📌 Key points:"])
+def test_truncation_does_not_end_on_a_section_header(header):
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→ {_FERN}/10]"
+    text = f"{first}\n\n{header}\n• Library hours changed for the whole winter [→ {_FERN}/12]"
+    limit = text.index("whole")
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
 def test_truncation_hard_cut_backs_off_from_a_link():
     text = f"no sentence end here [→ {_FERN}/10]"
     limit = text.index("fernvalley")
