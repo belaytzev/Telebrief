@@ -51,8 +51,8 @@ Rules:
 
 Two families.
 
-- **Schibsted Grotesk** (400–800) for everything you read: headings and body. It was drawn for a news publisher, which suits a product that writes news briefs, and one family keeps the page calm.
-- **JetBrains Mono** (400, 500) only for things you type or paste: commands, config keys, file names, code. Never for labels or decoration.
+- **Schibsted Grotesk** (variable, weights 400–800 allowed, from `@fontsource-variable`) for everything you read: headings and body. It was drawn for a news publisher, which suits a product that writes news briefs, and one family keeps the page calm.
+- **JetBrains Mono** (variable, weights 400 and 500 allowed, from `@fontsource-variable`) only for things you type or paste: commands, config keys, file names, code. Never for labels or decoration.
 
 Scale, ratio about 1.25 from a 16px base:
 
@@ -152,7 +152,7 @@ Rules:
 
 ## Library choice
 
-The site is static Astro with one dependency. Tabs, menu and code blocks are built from native elements and plain CSS, so no UI library is added. Revisit if the site grows an interactive docs section.
+The site is static Astro. Besides Astro, only the two font packages are dependencies. Tabs, menu and code blocks are built from native elements and plain CSS, so no UI library is added. Revisit if the site grows an interactive docs section.
 
 `:has()` drives the switches, so the floor is Chrome and Edge 105, Safari 15.4 and Firefox 121. Older browsers show the default panel of each switch.
 
