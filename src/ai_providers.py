@@ -28,6 +28,22 @@ def _redact_url(url: str) -> str:
 
 _RETRYABLE_PARAMS = ("temperature", "reasoning_effort", "max_completion_tokens")
 
+# Module-level so the Summarizer and Grouper providers of one process share what they learned.
+_REJECTED_PARAMS: Dict[str, set[str]] = {}
+
+
+def _drop_param(create_kwargs: Dict[str, Any], param: str) -> Any:
+    value = create_kwargs.pop(param)
+    if param == "max_completion_tokens":
+        create_kwargs["max_tokens"] = value
+    return value
+
+
+def _apply_rejected_params(create_kwargs: Dict[str, Any]) -> None:
+    for param in _REJECTED_PARAMS.get(create_kwargs["model"], ()):
+        if param in create_kwargs:
+            _drop_param(create_kwargs, param)
+
 
 class TokenBudgetExhaustedError(RuntimeError):
     """Raised when a provider exhausts its token budget without producing visible output."""
@@ -87,6 +103,7 @@ class OpenAIProvider(AIProvider):
         }
         if reasoning_effort is not None:
             create_kwargs["reasoning_effort"] = reasoning_effort
+        _apply_rejected_params(create_kwargs)
 
         try:
             response = await self.client.chat.completions.create(**create_kwargs)
@@ -137,11 +154,13 @@ class OpenAIProvider(AIProvider):
             )
         return text
 
-    # ponytail: extra 400 round trip per call, cache rejected params per model if latency matters
     async def _handle_bad_request(
         self, create_kwargs: Dict[str, Any], exc: OpenAIBadRequestError
     ) -> Any:
-        """Retry without the parameter the model rejected, one parameter per attempt."""
+        """Retry without the parameter the model rejected, one parameter per attempt.
+
+        Only a param the API names is remembered for later calls: a guess could drop a valid one.
+        """
         param = exc.param
         if param is None:
             param = (
@@ -151,10 +170,10 @@ class OpenAIProvider(AIProvider):
             )
         if param not in _RETRYABLE_PARAMS or param not in create_kwargs:
             raise exc
+        if exc.param is not None:
+            _REJECTED_PARAMS.setdefault(create_kwargs["model"], set()).add(param)
 
-        value = create_kwargs.pop(param)
-        if param == "max_completion_tokens":
-            create_kwargs["max_tokens"] = value
+        value = _drop_param(create_kwargs, param)
         self.logger.debug("%s=%r rejected by model, retrying without it: %s", param, value, exc)
 
         try:

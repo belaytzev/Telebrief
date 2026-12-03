@@ -6,12 +6,21 @@ import pytest
 
 from src.ai_providers import (  # isort: skip
     _redact_url,
+    _REJECTED_PARAMS,
     AnthropicProvider,
     create_provider,
     OllamaProvider,
     OpenAIProvider,
     TokenBudgetExhaustedError,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_rejected_params():
+    _REJECTED_PARAMS.clear()
+    yield
+    _REJECTED_PARAMS.clear()
+
 
 # --- Factory tests ---
 
@@ -606,6 +615,108 @@ async def test_openai_provider_does_not_retry_unrelated_param(mock_logger):
             )
 
         assert provider.client.chat.completions.create.call_count == 1
+
+
+async def _complete(provider, model: str):
+    return await provider.chat_completion(
+        messages=[{"role": "user", "content": "Hello"}],
+        model=model,
+        temperature=0.1,
+        max_tokens=500,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_provider_remembers_rejected_temperature_per_model(mock_logger):
+    """The second call to the same model skips temperature in one request. Other models keep it."""
+    with patch("src.ai_providers.AsyncOpenAI"):
+        provider = OpenAIProvider(api_key="sk-test", logger=mock_logger)
+        create = AsyncMock(
+            side_effect=[
+                _param_error("temperature"),
+                _ok_response("first"),
+                _ok_response("second"),
+                _ok_response("other"),
+            ]
+        )
+        provider.client.chat.completions.create = create
+
+        assert await _complete(provider, "gpt-6-luna") == "first"
+        assert create.call_count == 2
+
+        assert await _complete(provider, "gpt-6-luna") == "second"
+        assert create.call_count == 3
+        assert "temperature" not in create.call_args_list[2][1]
+
+        assert await _complete(provider, "gpt-5-mini") == "other"
+        assert create.call_args_list[3][1]["temperature"] == 0.1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_provider_cache_shared_across_instances(mock_logger):
+    """A new provider (next stage of the same run) uses what an earlier one learned."""
+    with patch("src.ai_providers.AsyncOpenAI"):
+        first = OpenAIProvider(api_key="sk-test", logger=mock_logger)
+        first.client.chat.completions.create = AsyncMock(
+            side_effect=[_param_error("temperature"), _ok_response("a")]
+        )
+        await _complete(first, "gpt-6-luna")
+
+        second = OpenAIProvider(api_key="sk-test", logger=mock_logger)
+        second.client.chat.completions.create = AsyncMock(return_value=_ok_response("b"))
+        assert await _complete(second, "gpt-6-luna") == "b"
+        assert second.client.chat.completions.create.call_count == 1
+        assert "temperature" not in second.client.chat.completions.create.call_args[1]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_provider_remembers_max_tokens_rename(mock_logger):
+    """A remembered max_completion_tokens rejection renames it to max_tokens, not drops it."""
+    with patch("src.ai_providers.AsyncOpenAI"):
+        provider = OpenAIProvider(api_key="sk-test", logger=mock_logger)
+        create = AsyncMock(
+            side_effect=[
+                _param_error("max_completion_tokens"),
+                _ok_response("first"),
+                _ok_response("second"),
+            ]
+        )
+        provider.client.chat.completions.create = create
+
+        await _complete(provider, "legacy-model")
+        await _complete(provider, "legacy-model")
+
+        assert create.call_count == 3
+        second_kwargs = create.call_args_list[2][1]
+        assert "max_completion_tokens" not in second_kwargs
+        assert second_kwargs["max_tokens"] == 500
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_openai_provider_does_not_remember_guessed_param(mock_logger):
+    """A 400 without param is retried on a guess, but the guess is not remembered."""
+    import httpx
+    from openai import BadRequestError
+
+    no_param = BadRequestError(
+        message="Unsupported parameter",
+        response=httpx.Response(
+            400, request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        ),
+        body=None,
+    )
+    with patch("src.ai_providers.AsyncOpenAI"):
+        provider = OpenAIProvider(api_key="sk-test", logger=mock_logger)
+        provider.client.chat.completions.create = AsyncMock(
+            side_effect=[no_param, _ok_response("ok")]
+        )
+
+        assert await _complete(provider, "gpt-3.5-turbo") == "ok"
+        assert _REJECTED_PARAMS == {}
 
 
 # --- Ollama provider tests ---
