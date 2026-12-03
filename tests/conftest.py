@@ -1,11 +1,31 @@
 """Pytest configuration and fixtures."""
 
+import logging
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
 
 from src.config_loader import ChannelConfig, Config, Settings
+
+
+@pytest.fixture(autouse=True)
+def restore_telebrief_logger():
+    """Undo setup_logging() changes to the shared telebrief logger after each test."""
+    logger = logging.getLogger("telebrief")
+    saved_handlers = logger.handlers[:]
+    saved_level = logger.level
+    yield
+    root_handlers = logging.getLogger().handlers
+    for handler in logger.handlers[:]:
+        # In teardown pytest adds its capture handlers to non-propagating loggers
+        # and to root, and removes them itself.
+        if handler in saved_handlers or handler in root_handlers:
+            continue
+        logger.removeHandler(handler)
+        handler.close()
+    logger.setLevel(saved_level)
+    logger.propagate = True
 
 
 @pytest.fixture
