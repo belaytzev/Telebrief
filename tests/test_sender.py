@@ -1,11 +1,14 @@
 """Tests for sender module."""
 
+import datetime as dt
+import warnings
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
+from telegram.warnings import PTBDeprecationWarning
 
-from src.sender import DigestSender
+from src.sender import FLOOD_WAIT_BUDGET, DigestSender, _retry_after_seconds
 
 
 @pytest.mark.unit
@@ -519,3 +522,162 @@ async def test_summary_sent_before_channel_messages(
 
     third_call_kwargs = mock_bot.send_message.call_args_list[2][1]
     assert third_call_kwargs.get("text") == "Message 2"
+
+
+def _flood_sleeps(mock_sleep):
+    return [c.args[0] for c in mock_sleep.call_args_list if c.args[0] != 0.5]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_send_with_tracking_retries_once_after_retry_after(
+    sample_config, mock_logger, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("src.utils.MESSAGE_STORAGE_FILE", str(tmp_path / "digest_messages.json"))
+
+    with (
+        patch("src.sender.Bot") as mock_bot_class,
+        patch("src.sender.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(
+            side_effect=[RetryAfter(5), MagicMock(message_id=201), MagicMock(message_id=202)]
+        )
+        mock_bot_class.return_value = mock_bot
+
+        sender = DigestSender(sample_config, mock_logger)
+        result = await sender.send_channel_messages_with_tracking(
+            [("Channel 1", "Message 1"), ("Channel 2", "Message 2")], user_id=123456789
+        )
+
+    assert result is True
+    assert _flood_sleeps(mock_sleep) == [6]
+    assert mock_bot.send_message.call_count == 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_send_with_tracking_does_not_sleep_past_cap(
+    sample_config, mock_logger, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("src.utils.MESSAGE_STORAGE_FILE", str(tmp_path / "digest_messages.json"))
+
+    with (
+        patch("src.sender.Bot") as mock_bot_class,
+        patch("src.sender.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(side_effect=[RetryAfter(3600), MagicMock(message_id=202)])
+        mock_bot_class.return_value = mock_bot
+
+        sender = DigestSender(sample_config, mock_logger)
+        loop_result = await sender._send_channel_messages_loop(
+            123456789, [("Channel 1", "Message 1"), ("Channel 2", "Message 2")]
+        )
+
+    assert _flood_sleeps(mock_sleep) == []
+    assert loop_result == ([202], 1, ["Channel 1"])
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_send_with_tracking_flood_sleep_stays_within_budget(
+    sample_config, mock_logger, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("src.utils.MESSAGE_STORAGE_FILE", str(tmp_path / "digest_messages.json"))
+    channels = [(f"Channel {i}", f"Message {i}") for i in range(8)]
+
+    with (
+        patch("src.sender.Bot") as mock_bot_class,
+        patch("src.sender.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(side_effect=RetryAfter(59))
+        mock_bot_class.return_value = mock_bot
+
+        sender = DigestSender(sample_config, mock_logger)
+        result = await sender.send_channel_messages_with_tracking(channels, user_id=123456789)
+
+    assert result is False
+    assert sum(_flood_sleeps(mock_sleep)) <= FLOOD_WAIT_BUDGET
+    assert _flood_sleeps(mock_sleep) == [60, 60]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_cleanup_retries_once_after_retry_after(
+    sample_config, mock_logger, tmp_path, monkeypatch
+):
+    from src.utils import get_digest_message_ids, save_digest_message_ids
+
+    monkeypatch.setattr("src.utils.MESSAGE_STORAGE_FILE", str(tmp_path / "digest_messages.json"))
+    user_id = 123456789
+    save_digest_message_ids([101, 102], user_id)
+
+    with (
+        patch("src.sender.Bot") as mock_bot_class,
+        patch("src.sender.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        mock_bot = MagicMock()
+        mock_bot.delete_message = AsyncMock(side_effect=[RetryAfter(5), None, None])
+        mock_bot_class.return_value = mock_bot
+
+        sender = DigestSender(sample_config, mock_logger)
+        result = await sender.cleanup_old_digests(user_id)
+
+    assert result is True
+    mock_sleep.assert_awaited_once_with(6)
+    assert mock_bot.delete_message.call_count == 3
+    assert get_digest_message_ids(user_id) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "side_effect, expected_calls, expected_sleeps",
+    [
+        ([RetryAfter(3600)], 1, []),
+        ([RetryAfter(5), RetryAfter(5)], 2, [6]),
+    ],
+)
+async def test_cleanup_stops_when_flood_control_persists(
+    sample_config, mock_logger, tmp_path, monkeypatch, side_effect, expected_calls, expected_sleeps
+):
+    from src.utils import get_digest_message_ids, save_digest_message_ids
+
+    monkeypatch.setattr("src.utils.MESSAGE_STORAGE_FILE", str(tmp_path / "digest_messages.json"))
+    user_id = 123456789
+    save_digest_message_ids([101, 102, 103], user_id)
+
+    with (
+        patch("src.sender.Bot") as mock_bot_class,
+        patch("src.sender.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        mock_bot = MagicMock()
+        mock_bot.delete_message = AsyncMock(side_effect=side_effect)
+        mock_bot_class.return_value = mock_bot
+
+        sender = DigestSender(sample_config, mock_logger)
+        result = await sender.cleanup_old_digests(user_id)
+
+    assert result is False
+    assert mock_bot.delete_message.call_count == expected_calls
+    assert [c.args[0] for c in mock_sleep.call_args_list] == expected_sleeps
+    assert get_digest_message_ids(user_id) == [101, 102, 103]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ptb_timedelta", ["", "1"])
+def test_retry_after_seconds_reads_int_and_timedelta(monkeypatch, ptb_timedelta):
+    monkeypatch.setenv("PTB_TIMEDELTA", ptb_timedelta)
+    # RetryAfter.__init__ itself warns in PTB 22.x, only our read must stay silent
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        error = RetryAfter(dt.timedelta(seconds=7))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        seconds = _retry_after_seconds(error)
+
+    assert seconds == 7.0
+    assert not [w for w in caught if issubclass(w.category, PTBDeprecationWarning)]

@@ -3,13 +3,15 @@ Telegram bot sender for delivering digests.
 """
 
 import asyncio
+import datetime as dt
 import logging
-from typing import Literal, Optional
+import warnings
+from typing import Awaitable, Callable, Literal, Optional, TypeVar
 
 from telegram import Bot
 from telegram import Message as TelegramMessage
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from src.config_loader import Config
 from src.formatter import DigestFormatter
@@ -20,6 +22,21 @@ from src.utils import (
     save_digest_message_ids,
     split_message,
 )
+
+T = TypeVar("T")
+
+FLOOD_WAIT_CAP = 60
+FLOOD_WAIT_BUDGET = 120
+
+
+def _retry_after_seconds(error: RetryAfter) -> float:
+    # PTB 22.x warns on int access and switches to timedelta under PTB_TIMEDELTA
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        value = error.retry_after
+    if isinstance(value, dt.timedelta):
+        return value.total_seconds()
+    return float(value)
 
 
 class DigestSender:
@@ -38,6 +55,28 @@ class DigestSender:
         self.bot = Bot(token=config.telegram_bot_token)
         self.target_user_id = config.settings.target_user_id
         self.formatter = DigestFormatter(config, logger)
+        self._flood_budget: float = FLOOD_WAIT_BUDGET
+
+    async def _with_flood_retry(self, call: Callable[[], Awaitable[T]], what: str) -> T:
+        """Run a Bot API call, waiting out one RetryAfter within the cap and the run budget.
+
+        Raises:
+            RetryAfter: If the wait is too long or the retry hits flood control again
+        """
+        try:
+            return await call()
+        except RetryAfter as e:
+            wait = _retry_after_seconds(e) + 1
+            if wait > FLOOD_WAIT_CAP or wait > self._flood_budget:
+                self.logger.warning(
+                    f"Flood control on {what}: wait {wait:.0f}s exceeds limit "
+                    f"(budget left {self._flood_budget:.0f}s), not retrying"
+                )
+                raise
+            self._flood_budget -= wait
+            self.logger.warning(f"Flood control on {what}, retrying in {wait:.0f}s")
+            await asyncio.sleep(wait)
+            return await call()
 
     async def _send_formatted(self, user_id: int, text: str, what: str) -> TelegramMessage:
         """Send Markdown text as Telegram HTML, falling back to plain text if Telegram rejects it.
@@ -231,7 +270,18 @@ class DigestSender:
 
         self.logger.info(f"Cleaning up {len(message_ids)} previous digest messages")
 
-        outcomes = {mid: await self._delete_message(user_id, mid) for mid in message_ids}
+        self._flood_budget = FLOOD_WAIT_BUDGET
+        outcomes: dict[int, Literal["deleted", "retry", "dropped"]] = {}
+        for i, mid in enumerate(message_ids):
+            try:
+                outcomes[mid] = await self._delete_message(user_id, mid)
+            except RetryAfter:
+                self.logger.warning(
+                    f"Flood control persists, stopping cleanup: "
+                    f"{len(message_ids) - i} messages kept for retry"
+                )
+                outcomes.update({m: "retry" for m in message_ids[i:]})
+                break
         retry_ids = [mid for mid, outcome in outcomes.items() if outcome == "retry"]
         dropped_count = sum(outcome == "dropped" for outcome in outcomes.values())
         deleted_count = len(outcomes) - len(retry_ids) - dropped_count
@@ -251,9 +301,16 @@ class DigestSender:
     async def _delete_message(
         self, user_id: int, message_id: int
     ) -> Literal["deleted", "retry", "dropped"]:
-        """Delete one message and report what happened to it."""
+        """Delete one message and report what happened to it.
+
+        Raises:
+            RetryAfter: If flood control outlasts one retry, so the caller can stop
+        """
         try:
-            await self.bot.delete_message(chat_id=user_id, message_id=message_id)
+            await self._with_flood_retry(
+                lambda: self.bot.delete_message(chat_id=user_id, message_id=message_id),
+                f"delete {message_id}",
+            )
             return "deleted"
         except (BadRequest, Forbidden) as e:
             if "message to delete not found" in str(e).lower():
@@ -261,6 +318,8 @@ class DigestSender:
                 return "deleted"
             self.logger.warning(f"Cannot delete message {message_id}, dropping it: {e}")
             return "dropped"
+        except RetryAfter:
+            raise
         except TelegramError as e:
             self.logger.warning(f"Failed to delete message {message_id}, will retry: {e}")
             return "retry"
@@ -279,7 +338,9 @@ class DigestSender:
         Returns:
             Message ID if successful, None otherwise
         """
-        message = await self._send_formatted(user_id, message_text, channel_name)
+        message = await self._with_flood_retry(
+            lambda: self._send_formatted(user_id, message_text, channel_name), channel_name
+        )
         return message.message_id
 
     async def _send_summary_message(
@@ -298,7 +359,9 @@ class DigestSender:
             Message ID if successful, None otherwise
         """
         try:
-            message = await self._send_formatted(user_id, summary_message, "summary")
+            message = await self._with_flood_retry(
+                lambda: self._send_formatted(user_id, summary_message, "summary"), "summary"
+            )
         except TelegramError as e:
             self.logger.warning(f"⚠️ Failed to send summary message: {e}")
             return None
@@ -396,6 +459,8 @@ class DigestSender:
 
         self.logger.info(f"Sending {len(channel_messages)} channel messages to user {user_id}")
 
+        self._flood_budget = FLOOD_WAIT_BUDGET
+
         # Send summary placeholder FIRST so it appears at the top of the chat
         summary_id = None
         if summary_message:
@@ -408,8 +473,12 @@ class DigestSender:
 
         if summary_id is not None and success_count == 0:
             # All channel sends failed; remove the orphaned placeholder
+            placeholder_id = summary_id
             try:
-                await self.bot.delete_message(chat_id=user_id, message_id=summary_id)
+                await self._with_flood_retry(
+                    lambda: self.bot.delete_message(chat_id=user_id, message_id=placeholder_id),
+                    "orphaned summary",
+                )
                 self.logger.info("🗑️ Removed orphaned summary placeholder (no channels succeeded)")
                 summary_id = None
             except TelegramError as e:
