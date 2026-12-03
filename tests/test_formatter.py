@@ -4,6 +4,7 @@ import pytest
 
 from src.formatter import DigestFormatter
 from src.grouper import GroupedPoint
+from src.utils import markdown_to_telegram_html
 
 
 @pytest.fixture
@@ -457,3 +458,45 @@ def test_format_group_summary_message_russian(sample_config, mock_logger):
 
     assert "Дайджест завершён" in msg
     assert "Группы" in msg
+
+
+_QUARRY_URL = "https://t.me/quarrynotes"
+
+
+@pytest.mark.unit
+def test_source_tag_links_first_message_and_numbers_the_rest(english_config, mock_logger):
+    formatter = DigestFormatter(english_config, mock_logger)
+    point = GroupedPoint(
+        point="Bridge reopened",
+        source="Quarry Notes",
+        source_url=_QUARRY_URL,
+        message_urls=[f"{_QUARRY_URL}/1", f"{_QUARRY_URL}/2", f"{_QUARRY_URL}/3"],
+    )
+    msg = formatter.format_group_message("News", [point], hours=24)
+
+    assert (
+        f"- Bridge reopened ([📺 Quarry Notes]({_QUARRY_URL}/1) "
+        f"[[2]]({_QUARRY_URL}/2) [[3]]({_QUARRY_URL}/3))"
+    ) in msg
+    html = markdown_to_telegram_html(msg)
+    assert f'<a href="{_QUARRY_URL}/1">📺 Quarry Notes</a>' in html
+    assert f'<a href="{_QUARRY_URL}/2">[2]</a>' in html
+    assert f'<a href="{_QUARRY_URL}/3">[3]</a>' in html
+
+
+@pytest.mark.unit
+def test_source_tag_falls_back_to_channel_url(english_config, mock_logger):
+    formatter = DigestFormatter(english_config, mock_logger)
+    point = GroupedPoint(point="Bridge reopened", source="Quarry Notes", source_url=_QUARRY_URL)
+    msg = formatter.format_group_message("News", [point], hours=24)
+
+    assert f"- Bridge reopened ([📺 Quarry Notes]({_QUARRY_URL}))" in msg
+
+
+@pytest.mark.unit
+def test_source_tag_without_source_name_still_links(english_config, mock_logger):
+    formatter = DigestFormatter(english_config, mock_logger)
+    point = GroupedPoint(point="Bridge reopened", source="", message_urls=[f"{_QUARRY_URL}/1"])
+    msg = formatter.format_group_message("News", [point], hours=24)
+
+    assert f"- Bridge reopened ([→]({_QUARRY_URL}/1))" in msg

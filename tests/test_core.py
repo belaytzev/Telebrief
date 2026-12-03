@@ -10,6 +10,7 @@ from src.config_loader import ChannelConfig, FilterSpec, StorageConfig
 from src.core import (
     _apply_filters,
     _collect_messages,
+    _log_unlinked_points,
     _resolve_channel,
     build_digest,
     collect_channel_messages,
@@ -469,6 +470,24 @@ async def test_channel_mode_skips_grouper(sample_config, mock_logger, sample_mes
         # Should have used per-channel formatting
         mock_formatter.format_channel_message.assert_called_once()
         mock_sender.send_channel_messages_with_tracking.assert_called_once()
+        mock_logger.info.assert_any_call("%d of %d digest points have no message link%s", 0, 0, "")
+
+
+@pytest.mark.unit
+def test_log_unlinked_points_names_channels(mock_logger):
+    summaries = {
+        "Fern Valley": "1️⃣ Bridge reopened [→ https://t.me/fernvalley/10]\n• Market moved",
+        "Quarry Notes": "• Quarry closed\n• Road works",
+        "Tidy Feed": "1️⃣ Fully linked [→ https://t.me/tidyfeed/3]",
+    }
+    _log_unlinked_points(summaries, mock_logger)
+
+    mock_logger.info.assert_called_once_with(
+        "%d of %d digest points have no message link%s",
+        3,
+        5,
+        " (Fern Valley: 1, Quarry Notes: 2)",
+    )
 
 
 def _make_collector_mock(sample_messages):

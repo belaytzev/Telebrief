@@ -861,3 +861,189 @@ class TestGrouperMissingChannelWarning:
         assert not any("missing from grouped output" in m for m in _logged(mock_logger.warning))
         failure_logs = _logged(mock_logger.warning) + _logged(mock_logger.error)
         assert any("Ch2" in m for m in failure_logs)
+
+
+# --- Message links (Telebrief#67) ---
+
+_ORBIT = "Orbit Wire"
+_LUMEN = "Lumen Desk"
+_ORBIT_URL = "https://t.me/orbitwire"
+_LUMEN_URL = "https://t.me/lumendesk"
+_LAUNCH = "🚀 Kestrel-9 rocket reached orbit on its third test flight"
+
+
+class TestExtractorMessageUrls:
+    """Pass 2a returns message links as a field and keeps them out of point."""
+
+    async def _extract(self, grouper, items):
+        grouper.provider.chat_completion.return_value = json.dumps(items)
+        return await grouper._extract_bullets_from_channel(
+            channel_name=_ORBIT, summary="- launch", source_url=_ORBIT_URL
+        )
+
+    async def test_urls_list_becomes_message_urls(self, grouper):
+        result = await self._extract(
+            grouper,
+            [{"point": _LAUNCH, "urls": [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]}],
+        )
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+        assert result[0].source_url == _ORBIT_URL
+
+    async def test_url_string_is_accepted(self, grouper):
+        result = await self._extract(grouper, [{"point": _LAUNCH, "url": f"{_ORBIT_URL}/101"}])
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_markers_left_in_point_are_cut_out(self, grouper):
+        point = f"{_LAUNCH} [→ {_ORBIT_URL}/101] [→ {_ORBIT_URL}/102]"
+        result = await self._extract(grouper, [{"point": point, "urls": [f"{_ORBIT_URL}/101"]}])
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+
+    async def test_without_urls_message_urls_is_empty(self, grouper):
+        result = await self._extract(grouper, [{"point": _LAUNCH}])
+        assert result[0].message_urls == []
+
+    async def test_non_url_values_are_dropped(self, grouper):
+        result = await self._extract(
+            grouper, [{"point": f"{_LAUNCH} [→ link]", "urls": ["link", 42, "javascript:x"]}]
+        )
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == []
+
+    async def test_point_with_only_a_link_is_malformed(self, grouper):
+        result = await self._extract(grouper, [{"point": f"[→ {_ORBIT_URL}/101]"}])
+        assert result is None
+
+    def test_extractor_prompt_asks_for_urls_field(self, grouper):
+        system = grouper._build_extractor_prompt(_ORBIT, "- x")[0]["content"]
+        assert '"urls"' in system
+        assert "Preserve any links" not in system
+
+
+class TestLinksDoNotLeakIntoGateOrDedup:
+    def test_link_marker_is_not_a_concrete_entity(self):
+        bullets = [ExtractedBullet(point="🙂 просто фото [→ https://t.me/orbitwire/7]", source="C")]
+        assert _quality_gate_filter(bullets) == []
+
+    def test_dedup_merges_two_channels_and_both_links(self):
+        short = ExtractedBullet(
+            point="🚀 Kestrel-9 reached orbit",
+            source=_ORBIT,
+            source_url=_ORBIT_URL,
+            message_urls=[f"{_ORBIT_URL}/101"],
+        )
+        longer = ExtractedBullet(
+            point="🚀 Kestrel-9 reached orbit ",  # same normalized text, longer raw text
+            source=_LUMEN,
+            source_url=_LUMEN_URL,
+            message_urls=[f"{_LUMEN_URL}/55", f"{_ORBIT_URL}/101"],
+        )
+        [merged] = _dedup_extracted([short, longer])
+        assert merged.source == f"{_LUMEN}, {_ORBIT}"
+        assert merged.source_url == _LUMEN_URL
+        assert merged.message_urls == [f"{_LUMEN_URL}/55", f"{_ORBIT_URL}/101"]
+
+    def test_dedup_ignores_link_markers_in_text(self):
+        bullets = [
+            ExtractedBullet(point=f"{_LAUNCH} [→ {_ORBIT_URL}/101]", source=_ORBIT),
+            ExtractedBullet(point=f"{_LAUNCH} [→ {_LUMEN_URL}/55]", source=_LUMEN),
+        ]
+        assert len(_dedup_extracted(bullets)) == 1
+
+
+class TestClassifierMessageUrls:
+    """Pass 2b keeps each bullet's links through a short id."""
+
+    _BULLETS = [
+        ExtractedBullet(
+            point=_LAUNCH, source=_ORBIT, source_url=_ORBIT_URL, message_urls=[f"{_ORBIT_URL}/101"]
+        ),
+        ExtractedBullet(
+            point=_LAUNCH, source=_LUMEN, source_url=_LUMEN_URL, message_urls=[f"{_LUMEN_URL}/55"]
+        ),
+    ]
+
+    async def _classify(self, grouper, response, bullets=None):
+        grouper.provider.chat_completion.return_value = json.dumps(response)
+        groups = grouper._build_group_definitions()
+        return await grouper._classify_bullets(bullets or self._BULLETS, groups)
+
+    def test_prompt_sends_short_ids(self, grouper):
+        groups = grouper._build_group_definitions()
+        user = grouper._build_classifier_prompt(self._BULLETS, groups)[1]["content"]
+        assert '"id": "b1"' in user
+        assert '"id": "b2"' in user
+        assert "https://" not in user
+
+    async def test_id_maps_back_to_links(self, grouper):
+        result = await self._classify(
+            grouper, {"Events": [{"id": "b2", "point": "rewritten by model", "source": "?"}]}
+        )
+        [point] = result["Events"]
+        assert point.point == _LAUNCH
+        assert point.source == _LUMEN
+        assert point.message_urls == [f"{_LUMEN_URL}/55"]
+
+    async def test_without_id_matches_text_and_source(self, grouper):
+        result = await self._classify(grouper, {"Events": [{"point": _LAUNCH, "source": _LUMEN}]})
+        assert result["Events"][0].message_urls == [f"{_LUMEN_URL}/55"]
+
+    async def test_without_id_unique_text_matches(self, grouper):
+        result = await self._classify(
+            grouper,
+            {"Events": [{"point": _LAUNCH.upper(), "source": "Unknown"}]},
+            self._BULLETS[:1],
+        )
+        assert result["Events"][0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_unmatched_point_falls_back_to_channel_url(self, grouper):
+        result = await self._classify(
+            grouper, {"Events": [{"point": "🛰 Something else entirely", "source": _ORBIT}]}
+        )
+        [point] = result["Events"]
+        assert point.message_urls == []
+        assert point.source_url == _ORBIT_URL
+
+    async def test_ambiguous_text_without_source_gets_no_links(self, grouper):
+        result = await self._classify(
+            grouper, {"Events": [{"point": _LAUNCH, "source": "Unknown"}]}
+        )
+        assert result["Events"][0].message_urls == []
+
+
+class TestUnlinkedPointCounter:
+    async def test_group_summaries_logs_points_without_link(self, grouper, mock_logger):
+        grouper.provider.chat_completion.side_effect = [
+            json.dumps([{"point": _LAUNCH, "urls": [f"{_ORBIT_URL}/101"]}]),
+            json.dumps([{"point": _CH2_BULLET}]),
+            json.dumps({"Events": [{"id": "b1"}], "News": [{"id": "b2"}]}),
+        ]
+        await grouper.group_summaries(
+            {_ORBIT: "- launch", _LUMEN: "- rate"},
+            {_ORBIT: _ORBIT_URL, _LUMEN: _LUMEN_URL},
+        )
+        assert "1 of 2 digest points have no message link" in _logged(mock_logger.info)
+
+    async def test_fallback_group_counts_too(self, grouper, mock_logger):
+        grouper.provider.chat_completion.side_effect = [
+            json.dumps([{"point": _LAUNCH}]),
+            "not json",
+        ]
+        await grouper.group_summaries({_ORBIT: f"• {_LAUNCH} [→ {_ORBIT_URL}/101]\n• plain"})
+        assert "1 of 2 digest points have no message link" in _logged(mock_logger.info)
+
+
+class TestFallbackGroupLinks:
+    def test_fallback_moves_markers_into_message_urls(self, grouper):
+        summary = (
+            f"1️⃣ {_LAUNCH} [→ {_ORBIT_URL}/101] [→ {_ORBIT_URL}/102]\n"
+            "• Pad repairs finished\n"
+            f"[→ {_ORBIT_URL}/103]"
+        )
+        result = grouper._build_fallback_group({_ORBIT: summary}, {_ORBIT: _ORBIT_URL})
+        points = next(iter(result.values()))
+        assert [p.point for p in points] == [f"1️⃣ {_LAUNCH}", "Pad repairs finished"]
+        assert points[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+        assert points[1].message_urls == []
+        assert points[1].source_url == _ORBIT_URL

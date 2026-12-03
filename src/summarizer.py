@@ -4,6 +4,7 @@ AI-powered summarizer using pluggable providers with configurable output languag
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,6 +19,21 @@ ERROR_SUMMARY_PREFIX = "Error processing channel"
 MAX_SUMMARY_CHARS = 3500
 _MINOR_OVERAGE_CHARS = 200  # truncate directly without retry for small overages
 _SUMMARY_CONCURRENCY = 10
+
+_URL_SPAN_RE = re.compile(r"https?://[^\s\]]+")
+_LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*\]?")
+_POINT_LINE_RE = re.compile(r"^\s*(?:[1-9]️?⃣|•)")
+_HAS_URL_RE = re.compile(r"https?://")
+
+
+def count_unlinked_points(summary: str) -> tuple[int, int]:
+    """Return (points without a link, all points) for a channel summary.
+
+    A point is a line that starts with a keycap number (1️⃣) or •, so the
+    📎 Also: items count and section headers do not.
+    """
+    points = [line for line in summary.splitlines() if _POINT_LINE_RE.match(line)]
+    return sum(1 for line in points if not _HAS_URL_RE.search(line)), len(points)
 
 
 def _load_base_template(path: str) -> str:
@@ -205,6 +221,8 @@ SECTION 1 — Full summaries (most important posts, HARD CAP 5 bullets):
 - 1-2 sentences per bullet, max 150-200 characters each
 - Emoji at the start of each bullet
 - Be concise but informative
+- End each bullet with [→ link]: the exact link of its source message (after the last " | "); \
+add one [→ link] per message if the bullet merges several; omit it only if the message has no link
 
 SECTION 2 — 📎 Also: (every remaining post that passes the QUALITY GATE)
 - One line per post: • Brief subject [→ link] (omit [→ link] if no link in input for that message)
@@ -330,20 +348,28 @@ Messages (total: {actual_count}):
 
     @staticmethod
     def _truncate_at_sentence_boundary(text: str, max_chars: int) -> str:
-        """Truncate text at the last complete sentence within max_chars."""
+        """Truncate text at the last complete sentence or line within max_chars.
+
+        Never cuts inside a URL or a [→ url] marker: the dot in t.me is not a sentence end.
+        """
         if len(text) <= max_chars:
             return text
-        truncated = text[:max_chars]
-        # Find the last sentence-ending punctuation
-        last_period = -1
-        for i in range(len(truncated) - 1, -1, -1):
-            if truncated[i] in ".!?":
-                last_period = i
-                break
-        if last_period > 0:
-            return truncated[: last_period + 1]
-        # No sentence boundary found — hard truncate
-        return truncated
+        links = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(text)]
+        links += [(m.start(), m.end()) for m in _LINK_MARKER_SPAN_RE.finditer(text)]
+        marker_ends = {m.end() for m in _LINK_MARKER_SPAN_RE.finditer(text) if m[0].endswith("]")}
+
+        def tears_link(end: int) -> bool:
+            return any(start < end < stop for start, stop in links)
+
+        for end in range(max_chars, 0, -1):
+            if tears_link(end):
+                continue
+            nxt = text[end] if end < len(text) else ""
+            sentence_end = text[end - 1] in ".!?" and (not nxt or nxt.isspace())
+            if nxt == "\n" or end in marker_ends or sentence_end:
+                return text[:end].rstrip()
+        end = min([max_chars] + [start for start, stop in links if start < max_chars < stop])
+        return text[:end].rstrip()
 
     def _format_messages_for_prompt(self, messages: List[Message], max_chars: int = 8000) -> str:
         """
