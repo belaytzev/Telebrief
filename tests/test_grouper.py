@@ -915,6 +915,18 @@ class TestExtractorMessageUrls:
         result = await self._extract(grouper, [{"point": f"[→ {_ORBIT_URL}/101]"}])
         assert result is None
 
+    async def test_comma_joined_url_string_is_split(self, grouper):
+        result = await self._extract(
+            grouper,
+            [{"point": _LAUNCH, "url": f"{_ORBIT_URL}/101, {_ORBIT_URL}/102"}],
+        )
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+
+    async def test_markdown_link_marker_is_cut_out(self, grouper):
+        result = await self._extract(grouper, [{"point": f"{_LAUNCH} [→]({_ORBIT_URL}/101)"}])
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
     def test_extractor_prompt_asks_for_urls_field(self, grouper):
         system = grouper._build_extractor_prompt(_ORBIT, "- x")[0]["content"]
         assert '"urls"' in system
@@ -995,7 +1007,38 @@ class TestClassifierMessageUrls:
             {"Events": [{"point": _LAUNCH.upper(), "source": "Unknown"}]},
             self._BULLETS[:1],
         )
+        [point] = result["Events"]
+        assert point.message_urls == [f"{_ORBIT_URL}/101"]
+        assert point.source == _ORBIT
+        assert point.source_url == _ORBIT_URL
+
+    async def test_id_that_contradicts_text_is_resolved_by_text(self, grouper, mock_logger):
+        rate = ExtractedBullet(
+            point=_CH2_BULLET, source=_LUMEN, source_url=_LUMEN_URL, message_urls=["u-rate"]
+        )
+        bullets = [self._BULLETS[0], rate]
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [{"id": "b1", "point": _LAUNCH, "source": _ORBIT}],
+                "News": [{"id": "b1", "point": _CH2_BULLET, "source": _LUMEN}],
+            },
+            bullets,
+        )
+        assert [p.point for p in result["Events"]] == [_LAUNCH]
+        [news] = result["News"]
+        assert news.point == _CH2_BULLET
+        assert news.message_urls == ["u-rate"]
+        assert mock_logger.warning.call_args_list == []
+
+    async def test_id_with_rewritten_text_keeps_id_and_warns(self, grouper, mock_logger):
+        result = await self._classify(
+            grouper, {"Events": [{"id": "b1", "point": "paraphrased launch", "source": _ORBIT}]}
+        )
         assert result["Events"][0].message_urls == [f"{_ORBIT_URL}/101"]
+        assert _logged(mock_logger.warning) == [
+            "Classifier item b1: text matches no input bullet, kept the id match"
+        ]
 
     async def test_unmatched_point_falls_back_to_channel_url(self, grouper):
         result = await self._classify(
@@ -1047,3 +1090,15 @@ class TestFallbackGroupLinks:
         assert points[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
         assert points[1].message_urls == []
         assert points[1].source_url == _ORBIT_URL
+
+    def test_fallback_skips_recap_and_section_headers(self, grouper):
+        summary = (
+            "🚀 Orbit Wire: a launch day\n\n"
+            "📌 Key points:\n"
+            f"1️⃣ {_LAUNCH} [→ {_ORBIT_URL}/101]\n\n"
+            "📎 Also:\n"
+            f"• Pad repairs finished [→ {_ORBIT_URL}/102]"
+        )
+        result = grouper._build_fallback_group({_ORBIT: summary})
+        points = next(iter(result.values()))
+        assert [p.point for p in points] == [f"1️⃣ {_LAUNCH}", "Pad repairs finished"]

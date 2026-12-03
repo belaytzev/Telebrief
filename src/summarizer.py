@@ -21,7 +21,7 @@ _MINOR_OVERAGE_CHARS = 200  # truncate directly without retry for small overages
 _SUMMARY_CONCURRENCY = 10
 
 _URL_SPAN_RE = re.compile(r"https?://[^\s\]]+")
-_LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*\]?")
+_LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*(?:\](?:\([^)\n]*\)?)?)?")
 _POINT_LINE_RE = re.compile(r"^\s*(?:[1-9]️?⃣|•)")
 _HAS_URL_RE = re.compile(r"https?://")
 
@@ -348,26 +348,34 @@ Messages (total: {actual_count}):
 
     @staticmethod
     def _truncate_at_sentence_boundary(text: str, max_chars: int) -> str:
-        """Truncate text at the last complete sentence or line within max_chars.
+        """Truncate text at the last complete line, or else sentence, within max_chars.
 
-        Never cuts inside a URL or a [→ url] marker: the dot in t.me is not a sentence end.
+        A line end or a closed [→ url] marker wins over a sentence end inside a
+        point, so the kept points keep their links. Never cuts inside a URL or a
+        marker: the dot in t.me is not a sentence end.
         """
         if len(text) <= max_chars:
             return text
+        markers = list(_LINK_MARKER_SPAN_RE.finditer(text))
         links = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(text)]
-        links += [(m.start(), m.end()) for m in _LINK_MARKER_SPAN_RE.finditer(text)]
-        marker_ends = {m.end() for m in _LINK_MARKER_SPAN_RE.finditer(text) if m[0].endswith("]")}
+        links += [(m.start(), m.end()) for m in markers]
+        marker_ends = {m.end() for m in markers if m[0].endswith(("]", ")"))}
 
         def tears_link(end: int) -> bool:
             return any(start < end < stop for start, stop in links)
 
-        for end in range(max_chars, 0, -1):
-            if tears_link(end):
-                continue
+        def line_end(end: int) -> bool:
+            return (end < len(text) and text[end] == "\n") or end in marker_ends
+
+        def sentence_end(end: int) -> bool:
             nxt = text[end] if end < len(text) else ""
-            sentence_end = text[end - 1] in ".!?" and (not nxt or nxt.isspace())
-            if nxt == "\n" or end in marker_ends or sentence_end:
-                return text[:end].rstrip()
+            return text[end - 1] in ".!?" and (not nxt or nxt.isspace())
+
+        # A line end below half the limit would drop too much prose; a sentence end wins then.
+        for is_cut, floor in ((line_end, max_chars // 2), (sentence_end, 0), (line_end, 0)):
+            for end in range(max_chars, floor, -1):
+                if is_cut(end) and not tears_link(end) and text[:end].strip():
+                    return text[:end].rstrip()
         end = min([max_chars] + [start for start, stop in links if start < max_chars < stop])
         return text[:end].rstrip()
 

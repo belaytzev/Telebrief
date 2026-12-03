@@ -63,7 +63,8 @@ def _strip_channel_summary_noise(summary: str) -> str:
     return cleaned.rstrip()
 
 
-_LINK_MARKER_RE = re.compile(r"\s*\[\s*(?:→|->)\s*([^\[\]\n]*?)\s*\]")
+# [→ url] or the markdown form [→](url)
+_LINK_MARKER_RE = re.compile(r"\s*\[\s*(?:→|->)\s*(?:\]\(\s*([^()\n]*?)\s*\)|([^\[\]\n]*?)\s*\])")
 _LINK_SEPARATOR_RE = re.compile(r"[\s,]+")
 _VALID_URL_RE = re.compile(r"https?://[^\s()\[\]<>]+")
 
@@ -72,14 +73,16 @@ def _unique(urls: List[str]) -> List[str]:
     return list(dict.fromkeys(urls))
 
 
+def _valid_urls(text: str) -> List[str]:
+    return [t for t in _LINK_SEPARATOR_RE.split(text) if _VALID_URL_RE.fullmatch(t)]
+
+
 def _split_links(text: str) -> tuple[str, List[str]]:
     """Cut every [→ url] marker out of text. Return (clean text, urls in order)."""
     urls: List[str] = []
 
     def _take(match: re.Match[str]) -> str:
-        for token in _LINK_SEPARATOR_RE.split(match.group(1)):
-            if _VALID_URL_RE.fullmatch(token):
-                urls.append(token)
+        urls.extend(_valid_urls(match.group(1) or match.group(2) or ""))
         return ""
 
     clean = _LINK_MARKER_RE.sub(_take, text)
@@ -91,8 +94,7 @@ def _coerce_urls(value: Any) -> List[str]:
     items = [value] if isinstance(value, str) else value
     if not isinstance(items, list):
         return []
-    stripped = (v.strip() for v in items if isinstance(v, str))
-    return [v for v in stripped if _VALID_URL_RE.fullmatch(v)]
+    return [url for v in items if isinstance(v, str) for url in _valid_urls(v)]
 
 
 def _normalize_point(point: str) -> str:
@@ -495,11 +497,25 @@ class DigestGrouper:
     ) -> Optional[GroupedPoint]:
         """Turn one classifier item into a GroupedPoint, or None if it is malformed.
 
-        Message links come from the input bullet: by id first, then by
-        (source, text), then by text when only one bullet has it. Otherwise
-        the point keeps only the channel URL.
+        Message links come from the input bullet: by id, checked against the
+        returned text, then by (source, text), then by text when only one bullet
+        has it. Otherwise the point keeps only the channel URL.
         """
-        bullet = index.by_id.get(str(item.get("id", "")))
+        item_id = str(item.get("id", ""))
+        bullet = index.by_id.get(item_id)
+        src = str(item.get("source", ""))
+        point_text, marker_urls = _split_links(str(item.get("point", "")))
+        if point_text and (
+            bullet is None or _normalize_point(point_text) != _normalize_point(bullet.point)
+        ):
+            by_text = index.find(src, point_text)
+            if by_text is not None:
+                bullet = by_text
+            elif bullet is not None:
+                self.logger.warning(
+                    "Classifier item %s: text matches no input bullet, kept the id match",
+                    item_id,
+                )
         if bullet is not None:
             return GroupedPoint(
                 point=bullet.point,
@@ -509,14 +525,11 @@ class DigestGrouper:
             )
         if "point" not in item:
             return None
-        src = str(item.get("source", ""))
-        point_text, marker_urls = _split_links(str(item["point"]))
-        bullet = index.find(src, point_text)
         return GroupedPoint(
             point=point_text,
             source=src,
             source_url=urls.get(src, ""),
-            message_urls=list(bullet.message_urls) if bullet else marker_urls,
+            message_urls=marker_urls,
         )
 
     def _collect_group_points(
@@ -716,13 +729,20 @@ class DigestGrouper:
         channel_summaries: Dict[str, str],
         channel_urls: Optional[Dict[str, str]] = None,
     ) -> Dict[str, List[GroupedPoint]]:
-        """Build a single 'Other' group from all channel summaries as fallback."""
+        """Build a single 'Other' group from all channel summaries as fallback.
+
+        Skips the 🚀 recap line and the section headers, as the extractor path does.
+        """
         urls = channel_urls or {}
         other_name = self._ui["group_other"]
         fallback_points = []
         for channel_name, summary in channel_summaries.items():
-            for line in summary.strip().splitlines():
-                point, message_urls = _split_links(line.strip().lstrip("•-–— "))
+            body = _LEADING_ROCKET_HEADER_RE.sub("", summary.strip(), count=1)
+            for line in body.splitlines():
+                line = line.strip()
+                if _KEY_POINTS_HEADER_RE.fullmatch(line) or _SECTION_TWO_SPLIT_RE.fullmatch(line):
+                    continue
+                point, message_urls = _split_links(line.lstrip("•-–— "))
                 if point:
                     fallback_points.append(
                         GroupedPoint(

@@ -170,7 +170,7 @@ Each topic is one Telegram message. The source tag after a point links to the me
 # 🎪 Events
 *02 May 2026*
 
-- 🚀 Framework 2.0 released: faster builds, new plugin API ([💻 Tech News](https://t.me/technews/812) [[2]](https://t.me/devweekly/77))
+- 🚀 Framework 2.0 released: faster builds, new plugin API ([💻 Tech News, Dev Weekly](https://t.me/technews/812) [[2]](https://t.me/devweekly/77))
 - 🏠 Self-hosting meetup on Friday ([💻 Tech News](https://t.me/technews/820))
 - 🎤 Conference schedule published ([📺 City Events](https://t.me/cityevents))
 

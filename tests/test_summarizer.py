@@ -904,6 +904,36 @@ def test_truncation_keeps_closing_link_marker():
 
 
 @pytest.mark.unit
+def test_truncation_prefers_line_end_over_sentence_inside_a_point():
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→ {_FERN}/10]"
+    text = f"{first}\n2️⃣ Fact one. Fact two [→ {_FERN}/11]"
+    limit = text.index("Fact two") + 4
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
+def test_truncation_keeps_markdown_link_marker_whole():
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→]({_FERN}/10)"
+    text = f"{first} and a tail that goes on without any end"
+    limit = len(first) + 10
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
+def test_truncation_short_line_end_loses_to_sentence_end():
+    text = "🚀 Header\n" + "Long prose sentence. " * 10 + "tail without end " * 5
+    limit = len(text) - 20
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result.endswith("Long prose sentence.")
+    assert len(result) > limit // 2
+
+
+@pytest.mark.unit
 def test_truncation_hard_cut_backs_off_from_a_link():
     text = f"no sentence end here [→ {_FERN}/10]"
     limit = text.index("fernvalley")
