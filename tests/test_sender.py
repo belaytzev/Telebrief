@@ -339,6 +339,9 @@ async def test_send_channel_messages_with_tracking_partial_failure(
     assert result is True
     assert mock_bot.send_message.call_count == 2
     assert get_digest_message_ids(123456789) == [202]
+    warning = " ".join(str(c.args[0]) for c in mock_logger.warning.call_args_list)
+    assert "Sent 1/2" in warning
+    assert "Failed: Channel 1" in warning
 
 
 @pytest.mark.unit

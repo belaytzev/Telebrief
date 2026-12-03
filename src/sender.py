@@ -313,7 +313,7 @@ class DigestSender:
             failed_channels: List of failed channel names
 
         Returns:
-            True if all successful, False otherwise
+            True if at least one channel message was sent, False otherwise
         """
         if success_count == total_count:
             self.logger.info(f"✅ All {success_count} channel messages sent successfully")
@@ -381,7 +381,7 @@ class DigestSender:
             user_id: Target user ID (defaults to configured user)
 
         Returns:
-            True if all messages sent successfully, False otherwise
+            True if at least one channel message was sent, False otherwise
         """
         if user_id is None:
             user_id = self.target_user_id
