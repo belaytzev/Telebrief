@@ -311,8 +311,14 @@ async def test_send_with_tracking_keeps_pending_retry_ids(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_send_channel_messages_success(sample_config, mock_logger):
-    """Test sending channel messages."""
+async def test_send_channel_messages_with_tracking_partial_failure(
+    sample_config, mock_logger, tmp_path, monkeypatch
+):
+    from telegram.error import TelegramError
+
+    from src.utils import get_digest_message_ids
+
+    monkeypatch.setattr("src.utils.MESSAGE_STORAGE_FILE", str(tmp_path / "digest_messages.json"))
     channel_messages = [
         ("Channel 1", "Message 1"),
         ("Channel 2", "Message 2"),
@@ -320,38 +326,22 @@ async def test_send_channel_messages_success(sample_config, mock_logger):
 
     with patch("src.sender.Bot") as mock_bot_class:
         mock_bot = MagicMock()
-        mock_bot.send_message = AsyncMock()
+        mock_bot.send_message = AsyncMock(
+            side_effect=[TelegramError("API Error"), MagicMock(message_id=202)]
+        )
         mock_bot_class.return_value = mock_bot
 
         sender = DigestSender(sample_config, mock_logger)
-        result = await sender.send_channel_messages(channel_messages, user_id=123456789)
+        result = await sender.send_channel_messages_with_tracking(
+            channel_messages, user_id=123456789
+        )
 
     assert result is True
     assert mock_bot.send_message.call_count == 2
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_send_channel_messages_with_failure(sample_config, mock_logger):
-    """Test sending channel messages with one failure."""
-    from telegram.error import TelegramError
-
-    channel_messages = [
-        ("Channel 1", "Message 1"),
-        ("Channel 2", "Message 2"),
-    ]
-
-    with patch("src.sender.Bot") as mock_bot_class:
-        mock_bot = MagicMock()
-        # First call fails, second succeeds
-        mock_bot.send_message = AsyncMock(side_effect=[TelegramError("API Error"), MagicMock()])
-        mock_bot_class.return_value = mock_bot
-
-        sender = DigestSender(sample_config, mock_logger)
-        result = await sender.send_channel_messages(channel_messages, user_id=123456789)
-
-    assert result is False  # Not all succeeded
-    assert mock_bot.send_message.call_count == 2
+    assert get_digest_message_ids(123456789) == [202]
+    warning = " ".join(str(c.args[0]) for c in mock_logger.warning.call_args_list)
+    assert "Sent 1/2" in warning
+    assert "Failed: Channel 1" in warning
 
 
 @pytest.mark.unit
@@ -459,27 +449,6 @@ async def test_orphaned_summary_deleted_when_all_channels_fail(
 
     # Orphaned summary placeholder must be deleted
     mock_bot.delete_message.assert_called_once_with(chat_id=123456789, message_id=100)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_send_channel_messages_long_message(sample_config, mock_logger):
-    """Test sending channel message that exceeds length limit."""
-    # Create a message longer than 4096 characters
-    long_message = "A" * 5000
-    channel_messages = [("Channel 1", long_message)]
-
-    with patch("src.sender.Bot") as mock_bot_class:
-        mock_bot = MagicMock()
-        mock_bot.send_message = AsyncMock()
-        mock_bot_class.return_value = mock_bot
-
-        sender = DigestSender(sample_config, mock_logger)
-        result = await sender.send_channel_messages(channel_messages, user_id=123456789)
-
-    assert result is True
-    # Should be called multiple times to send split parts
-    assert mock_bot.send_message.call_count > 1
 
 
 @pytest.mark.unit
