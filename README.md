@@ -164,7 +164,7 @@ digest_groups:
 
 Messages that fit none of them go into an automatic "Other" group.
 
-Each topic is one Telegram message. The source tag after a point links to the message the point came from. When the point has more sources, they follow as `[2]`, `[3]`. A point without a message link falls back to the channel link:
+Each topic is one Telegram message. The source tag after a point links to the message the point came from. When the point has more sources, they follow as `[2]`, `[3]`. A point without a message link falls back to the channel link. Telegram shows a link preview of the first link in each topic message, so the card usually shows the source post of the first point:
 
 ```markdown
 # 🎪 Events

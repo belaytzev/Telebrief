@@ -14,6 +14,8 @@ from src.summarizer import ERROR_SUMMARY_PREFIX
 from src.ui_strings import get_month_names, get_ui_strings
 
 _CHANNEL_URL_RE = re.compile(r"^https://t\.me/(?:c/\d+|[^/]{2,})$")
+# "[→ link]" copied from the prompt template when the message had no link
+_LINK_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\s*(?:→|->)\s*(?:link|url)?\s*\](?!\()", re.IGNORECASE)
 
 
 class DigestFormatter:
@@ -240,7 +242,7 @@ class DigestFormatter:
         parts.append(header)
 
         # Summary
-        parts.append(summary)
+        parts.append(_LINK_PLACEHOLDER_RE.sub("", summary))
 
         # Statistics for this channel
         if self.include_stats:

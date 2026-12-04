@@ -806,7 +806,8 @@ class TestGrouperMissingChannelWarning:
         )
 
         assert _logged(mock_logger.warning) == [
-            "Input channels missing from grouped output: Ch2 (extracted 2, after quality gate 2)"
+            "Classifier left 2 bullet(s) out of the digest: b2, b3",
+            "Input channels missing from grouped output: Ch2 (extracted 2, after quality gate 2)",
         ]
         assert not any("No bullets extracted" in m for m in _logged(mock_logger.info))
 
@@ -926,6 +927,22 @@ class TestExtractorMessageUrls:
         result = await self._extract(grouper, [{"point": f"{_LAUNCH} [→]({_ORBIT_URL}/101)"}])
         assert result[0].point == _LAUNCH
         assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_mixed_link_marker_is_cut_out_whole(self, grouper):
+        result = await self._extract(
+            grouper, [{"point": f"{_LAUNCH} [→ {_ORBIT_URL}/101]({_ORBIT_URL}/101)"}]
+        )
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_arrow_bracket_without_url_stays_in_text(self, grouper):
+        point = "📈 Key rate moved [→ 3.5%] on Thursday"
+        result = await self._extract(grouper, [{"point": point}])
+        assert result[0].point == point
+        assert result[0].message_urls == []
+
+    def test_template_link_placeholder_is_stripped_before_extraction(self):
+        assert _strip_channel_summary_noise("- 🚀 Launch [→ link]") == "- 🚀 Launch"
 
     def test_extractor_prompt_asks_for_urls_field(self, grouper):
         system = grouper._build_extractor_prompt(_ORBIT, "- x")[0]["content"]
@@ -1061,7 +1078,32 @@ class TestClassifierMessageUrls:
             },
         )
         assert [p.point for p in result["Events"]] == [_LAUNCH]
-        assert _logged(mock_logger.warning) == ["Dropped 1 malformed item(s) from group 'Events'"]
+        assert _logged(mock_logger.warning) == [
+            "Dropped 1 malformed item(s) from group 'Events'",
+            "Classifier left 1 bullet(s) out of the digest: b2",
+        ]
+
+    async def test_id_wins_when_its_text_names_a_bullet_already_placed(self, grouper, mock_logger):
+        rate = ExtractedBullet(
+            point=_CH2_BULLET, source=_LUMEN, source_url=_LUMEN_URL, message_urls=["u-rate"]
+        )
+        bullets = [self._BULLETS[0], rate]
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [
+                    {"id": "b2", "point": _CH2_BULLET, "source": _LUMEN},
+                    {"id": "b1", "point": _CH2_BULLET, "source": _LUMEN},
+                ]
+            },
+            bullets,
+        )
+        assert [p.point for p in result["Events"]] == [_CH2_BULLET, _LAUNCH]
+        assert mock_logger.warning.call_args_list == []
+
+    async def test_bullet_left_out_by_classifier_is_named(self, grouper, mock_logger):
+        await self._classify(grouper, {"Events": [{"id": "b1"}]})
+        assert _logged(mock_logger.warning) == ["Classifier left 1 bullet(s) out of the digest: b2"]
 
     async def test_unmatched_point_falls_back_to_channel_url(self, grouper):
         result = await self._classify(
@@ -1105,14 +1147,27 @@ class TestFallbackGroupLinks:
         summary = (
             f"1️⃣ {_LAUNCH} [→ {_ORBIT_URL}/101] [→ {_ORBIT_URL}/102]\n"
             "• Pad repairs finished\n"
+            "• Crew rotation announced\n"
             f"[→ {_ORBIT_URL}/103]"
         )
         result = grouper._build_fallback_group({_ORBIT: summary}, {_ORBIT: _ORBIT_URL})
         points = next(iter(result.values()))
-        assert [p.point for p in points] == [f"1️⃣ {_LAUNCH}", "Pad repairs finished"]
+        assert [p.point for p in points] == [
+            f"1️⃣ {_LAUNCH}",
+            "Pad repairs finished",
+            "Crew rotation announced",
+        ]
         assert points[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
         assert points[1].message_urls == []
         assert points[1].source_url == _ORBIT_URL
+        assert points[2].message_urls == [f"{_ORBIT_URL}/103"]
+
+    def test_fallback_marker_line_does_not_cross_channels(self, grouper):
+        result = grouper._build_fallback_group(
+            {_ORBIT: "• Pad repairs finished", _LUMEN: f"[→ {_LUMEN_URL}/9]\n• Rate held"}
+        )
+        points = next(iter(result.values()))
+        assert [(p.source, p.message_urls) for p in points] == [(_ORBIT, []), (_LUMEN, [])]
 
     def test_fallback_skips_recap_and_section_headers(self, grouper):
         summary = (

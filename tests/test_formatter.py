@@ -500,3 +500,13 @@ def test_source_tag_without_source_name_still_links(english_config, mock_logger)
     msg = formatter.format_group_message("News", [point], hours=24)
 
     assert f"- Bridge reopened ([→]({_QUARRY_URL}/1))" in msg
+
+
+@pytest.mark.unit
+def test_channel_message_drops_template_link_placeholder(english_config, mock_logger):
+    formatter = DigestFormatter(english_config, mock_logger)
+    summary = f"1️⃣ Bridge reopened [→ link]\n2️⃣ Quarry closed [→]({_QUARRY_URL}/2)"
+    msg = formatter.format_channel_message("Quarry Notes", summary, [], hours=24)
+
+    assert "1️⃣ Bridge reopened\n" in msg
+    assert f"2️⃣ Quarry closed [→]({_QUARRY_URL}/2)" in msg

@@ -40,7 +40,7 @@ _KEY_POINTS_HEADER_RE = re.compile(
 )
 _NUMBERED_EMOJI_PREFIX_RE = re.compile(r"(?<!\S)[1-9]️?⃣\s*")
 _TEMPLATE_TOKEN_RE = re.compile(
-    r"\[(?:emoji|brief\s+(?:fact|subject)|brief|fact|subject|link)\]\s*",
+    r"\[\s*(?:emoji|brief\s+(?:fact|subject)|brief|fact|subject|(?:(?:→|->)\s*)?(?:link|url))\s*\]\s*",
     re.IGNORECASE,
 )
 
@@ -63,10 +63,14 @@ def _strip_channel_summary_noise(summary: str) -> str:
     return cleaned.rstrip()
 
 
-# [→ url] or the markdown form [→](url)
-_LINK_MARKER_RE = re.compile(r"\s*\[\s*(?:→|->)\s*(?:\]\(\s*([^()\n]*?)\s*\)|([^\[\]\n]*?)\s*\])")
+# [→ url], the markdown form [→](url) and the mixed form [→ url](url)
+_LINK_MARKER_RE = re.compile(
+    r"\s*\[\s*(?:→|->)\s*"
+    r"(?:\]\(\s*([^()\n]*?)\s*\)|([^\[\]\n]*?)\s*\](?:\(\s*([^()\n]*?)\s*\))?)"
+)
 _LINK_SEPARATOR_RE = re.compile(r"[\s,]+")
 _VALID_URL_RE = re.compile(r"https?://[^\s()\[\]<>]+")
+_LINK_PLACEHOLDERS = {"", "link", "url"}
 
 
 def _unique(urls: List[str]) -> List[str]:
@@ -78,11 +82,19 @@ def _valid_urls(text: str) -> List[str]:
 
 
 def _split_links(text: str) -> tuple[str, List[str]]:
-    """Cut every [→ url] marker out of text. Return (clean text, urls in order)."""
+    """Cut every [→ url] marker out of text. Return (clean text, urls in order).
+
+    A bracket with an arrow but no URL stays in the text ("[→ 3.5%]"), unless it
+    is an empty or template placeholder ("[→ link]").
+    """
     urls: List[str] = []
 
     def _take(match: re.Match[str]) -> str:
-        urls.extend(_valid_urls(match.group(1) or match.group(2) or ""))
+        parts = [g for g in match.groups() if g]
+        found = [url for part in parts for url in _valid_urls(part)]
+        if not found and any(p.strip().lower() not in _LINK_PLACEHOLDERS for p in parts):
+            return match.group(0)
+        urls.extend(found)
         return ""
 
     clean = _LINK_MARKER_RE.sub(_take, text)
@@ -233,9 +245,19 @@ class _BulletIndex:
     def __init__(self, bullets: List[ExtractedBullet]):
         self.by_id = _bullet_ids(bullets)
         self.rewritten_kept = 0
+        self._used: set[int] = set()
         self._by_text: Dict[str, List[ExtractedBullet]] = {}
         for b in bullets:
             self._by_text.setdefault(_normalize_point(b.point), []).append(b)
+
+    def mark_used(self, bullet: ExtractedBullet) -> None:
+        self._used.add(id(bullet))
+
+    def is_used(self, bullet: ExtractedBullet) -> bool:
+        return id(bullet) in self._used
+
+    def unused_ids(self) -> List[str]:
+        return [bid for bid, b in self.by_id.items() if not self.is_used(b)]
 
     def find(self, source: str, point: str) -> Optional[ExtractedBullet]:
         candidates = self._by_text.get(_normalize_point(point), [])
@@ -495,12 +517,13 @@ class DigestGrouper:
 
     def _resolve_point(
         self, item: dict, index: "_BulletIndex", urls: Dict[str, str]
-    ) -> Optional[GroupedPoint]:
-        """Turn one classifier item into a GroupedPoint, or None if it is malformed.
+    ) -> Optional[tuple[GroupedPoint, Optional[ExtractedBullet]]]:
+        """Turn one classifier item into (GroupedPoint, input bullet), or None if malformed.
 
         Message links come from the input bullet: by id, checked against the
         returned text, then by (source, text), then by text when only one bullet
-        has it. Otherwise the point keeps only the channel URL.
+        has it. Otherwise the point keeps only the channel URL. When the text
+        names a bullet already placed, an unplaced id match wins.
         """
         item_id = str(item.get("id", ""))
         bullet = index.by_id.get(item_id)
@@ -513,29 +536,36 @@ class DigestGrouper:
             bullet is None or _normalize_point(point_text) != _normalize_point(bullet.point)
         ):
             by_text = index.find(src, point_text)
-            if by_text is not None:
-                bullet = by_text
-            elif bullet is not None:
+            id_wins = (
+                bullet is not None
+                and not index.is_used(bullet)
+                and (by_text is None or index.is_used(by_text))
+            )
+            if id_wins:
                 index.rewritten_kept += 1
                 self.logger.debug(
-                    "Classifier item %s: text matches no input bullet, kept the id match",
+                    "Classifier item %s: text matches no free input bullet, kept the id match",
                     item_id,
                 )
+            elif by_text is not None:
+                bullet = by_text
         if bullet is not None:
-            return GroupedPoint(
+            point = GroupedPoint(
                 point=bullet.point,
                 source=bullet.source,
                 source_url=bullet.source_url or urls.get(bullet.source, ""),
                 message_urls=list(bullet.message_urls),
             )
+            return point, bullet
         if not point_text:
             return None
-        return GroupedPoint(
+        point = GroupedPoint(
             point=point_text,
             source=src,
             source_url=urls.get(src, ""),
             message_urls=marker_urls,
         )
+        return point, None
 
     def _collect_group_points(
         self,
@@ -553,15 +583,18 @@ class DigestGrouper:
         malformed_skipped = 0
         dedup_dropped = 0
         for item in points:
-            point = self._resolve_point(item, index, urls) if isinstance(item, dict) else None
-            if point is None:
+            resolved = self._resolve_point(item, index, urls) if isinstance(item, dict) else None
+            if resolved is None:
                 malformed_skipped += 1
                 continue
+            point, bullet = resolved
             dedup_key = (target_name, point.source, _normalize_point(point.point))
             if dedup_key in seen_keys:
                 dedup_dropped += 1
                 continue
             seen_keys.add(dedup_key)
+            if bullet is not None:
+                index.mark_used(bullet)
             grouped.append(point)
         return grouped, malformed_skipped, dedup_dropped
 
@@ -612,22 +645,33 @@ class DigestGrouper:
                     )
                 if grouped:
                     result.setdefault(target_name, []).extend(grouped)
-            if total_dedup_dropped:
-                self.logger.info(
-                    "Dropped %d duplicate bullet(s) during deterministic dedup",
-                    total_dedup_dropped,
-                )
-            if index.rewritten_kept:
-                self.logger.info(
-                    "Classifier rewrote the text of %d bullet(s); kept them by id",
-                    index.rewritten_kept,
-                )
+            self._log_classifier_stats(index, total_dedup_dropped, bool(result))
             return result
 
         except (json.JSONDecodeError, ValueError) as e:
             self.logger.warning("Failed to parse grouper AI response: %s", e)
             self.logger.debug("Raw response: %s", response[:500])
             return {}
+
+    def _log_classifier_stats(
+        self, index: "_BulletIndex", dedup_dropped: int, has_result: bool
+    ) -> None:
+        if dedup_dropped:
+            self.logger.info(
+                "Dropped %d duplicate bullet(s) during deterministic dedup", dedup_dropped
+            )
+        if index.rewritten_kept:
+            self.logger.info(
+                "Classifier rewrote the text of %d bullet(s); kept them by id",
+                index.rewritten_kept,
+            )
+        missing_ids = index.unused_ids()
+        if has_result and missing_ids:
+            self.logger.warning(
+                "Classifier left %d bullet(s) out of the digest: %s",
+                len(missing_ids),
+                ", ".join(missing_ids),
+            )
 
     def _warn_missing_channels(
         self,
@@ -741,27 +785,32 @@ class DigestGrouper:
     ) -> Dict[str, List[GroupedPoint]]:
         """Build a single 'Other' group from all channel summaries as fallback.
 
-        Skips the 🚀 recap line and the section headers, as the extractor path does.
+        Skips the 🚀 recap line and the 📌/📎 section headers, so they do not
+        count as points without a link. A line that holds only [→ url] markers
+        adds its links to the previous point of the same channel.
         """
         urls = channel_urls or {}
         other_name = self._ui["group_other"]
-        fallback_points = []
+        fallback_points: List[GroupedPoint] = []
         for channel_name, summary in channel_summaries.items():
             body = _LEADING_ROCKET_HEADER_RE.sub("", summary.strip(), count=1)
+            previous: Optional[GroupedPoint] = None
             for line in body.splitlines():
                 line = line.strip()
                 if _KEY_POINTS_HEADER_RE.fullmatch(line) or _SECTION_TWO_SPLIT_RE.fullmatch(line):
                     continue
                 point, message_urls = _split_links(line.lstrip("•-–— "))
-                if point:
-                    fallback_points.append(
-                        GroupedPoint(
-                            point=point,
-                            source=channel_name,
-                            source_url=urls.get(channel_name, ""),
-                            message_urls=message_urls,
-                        )
-                    )
+                if not point:
+                    if previous is not None:
+                        previous.message_urls = _unique(previous.message_urls + message_urls)
+                    continue
+                previous = GroupedPoint(
+                    point=point,
+                    source=channel_name,
+                    source_url=urls.get(channel_name, ""),
+                    message_urls=message_urls,
+                )
+                fallback_points.append(previous)
         if fallback_points:
             return {other_name: fallback_points}
         return {}

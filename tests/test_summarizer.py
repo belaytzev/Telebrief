@@ -879,9 +879,11 @@ def test_count_unlinked_points_counts_numbered_and_also_lines():
         "📎 Also:\n"
         f"    • Library hours [→ {_FERN}/12]\n"
         "    • Farmers market moved\n"
+        f"    • Ticket site opened https://tickets.example.org [→ link]\n"
+        f"    • Merged note [→]({_FERN}/13)\n"
         "- dash lines are not counted"
     )
-    assert count_unlinked_points(summary) == (2, 4)
+    assert count_unlinked_points(summary) == (3, 6)
 
 
 @pytest.mark.unit
@@ -895,12 +897,22 @@ def test_truncation_does_not_cut_inside_a_link():
 
 
 @pytest.mark.unit
-def test_truncation_keeps_closing_link_marker():
+def test_truncation_does_not_stop_after_a_marker_mid_line():
     text = f"Bridge reopened. More text here [→ {_FERN}/10] and a long tail without end"
     limit = text.index("] and") + 6
     result = Summarizer._truncate_at_sentence_boundary(text, limit)
 
-    assert result.endswith(f"[→ {_FERN}/10]")
+    assert result == "Bridge reopened."
+
+
+@pytest.mark.unit
+def test_truncation_keeps_all_links_of_a_merged_point():
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→ {_FERN}/10]"
+    text = f"{first}\n2️⃣ Two posts merged here [→ {_FERN}/11] [→ {_FERN}/12]"
+    limit = text.index(f"[→ {_FERN}/12]") + 1
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
 
 
 @pytest.mark.unit
@@ -916,8 +928,8 @@ def test_truncation_prefers_line_end_over_sentence_inside_a_point():
 @pytest.mark.unit
 def test_truncation_keeps_markdown_link_marker_whole():
     first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→]({_FERN}/10)"
-    text = f"{first} and a tail that goes on without any end"
-    limit = len(first) + 10
+    text = f"{first}\n2️⃣ Next point [→]({_FERN}/11)"
+    limit = text.index("fernvalley/11")
     result = Summarizer._truncate_at_sentence_boundary(text, limit)
 
     assert result == first

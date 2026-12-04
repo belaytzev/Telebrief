@@ -24,17 +24,19 @@ _URL_SPAN_RE = re.compile(r"https?://[^\s\]]+")
 _LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*(?:\](?:\([^)\n]*\)?)?)?")
 _POINT_LINE_RE = re.compile(r"^\s*(?:[1-9]️?⃣|•)")
 _SECTION_HEADER_TAIL_RE = re.compile(r"(?:^|\n)[ \t]*(?:📌|📎)[^\n]*:\s*$")
-_HAS_URL_RE = re.compile(r"https?://")
+# [→ url], [→ url, url], [→](url) or [→ url](url) with a real URL inside
+_LINKED_MARKER_RE = re.compile(r"\[\s*(?:→|->)(?:[^\]\n]*https?://|\s*\]\(\s*https?://)")
 
 
 def count_unlinked_points(summary: str) -> tuple[int, int]:
     """Return (points without a link, all points) for a channel summary.
 
     A point is a line that starts with a keycap number (1️⃣) or •, so the
-    📎 Also: items count and section headers do not.
+    📎 Also: items count and section headers do not. A bare URL in the text
+    is not a message link; only a [→ url] marker counts.
     """
     points = [line for line in summary.splitlines() if _POINT_LINE_RE.match(line)]
-    return sum(1 for line in points if not _HAS_URL_RE.search(line)), len(points)
+    return sum(1 for line in points if not _LINKED_MARKER_RE.search(line)), len(points)
 
 
 def _load_base_template(path: str) -> str:
@@ -351,22 +353,20 @@ Messages (total: {actual_count}):
     def _truncate_at_sentence_boundary(text: str, max_chars: int) -> str:
         """Truncate text at the last complete line, or else sentence, within max_chars.
 
-        A line end or a closed [→ url] marker wins over a sentence end inside a
-        point, so the kept points keep their links. Never cuts inside a URL or a
-        marker: the dot in t.me is not a sentence end.
+        A line end wins over a sentence end inside a point, so the kept points
+        keep all their [→ url] links. Never cuts inside a URL or a marker: the
+        dot in t.me is not a sentence end.
         """
         if len(text) <= max_chars:
             return text
-        markers = list(_LINK_MARKER_SPAN_RE.finditer(text))
         links = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(text)]
-        links += [(m.start(), m.end()) for m in markers]
-        marker_ends = {m.end() for m in markers if m[0].endswith(("]", ")"))}
+        links += [(m.start(), m.end()) for m in _LINK_MARKER_SPAN_RE.finditer(text)]
 
         def tears_link(end: int) -> bool:
             return any(start < end < stop for start, stop in links)
 
         def line_end(end: int) -> bool:
-            if not ((end < len(text) and text[end] == "\n") or end in marker_ends):
+            if not (end < len(text) and text[end] == "\n"):
                 return False
             return not _SECTION_HEADER_TAIL_RE.search(text[:end])
 
