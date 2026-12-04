@@ -881,9 +881,11 @@ def test_count_unlinked_points_counts_numbered_and_also_lines():
         "    • Farmers market moved\n"
         f"    • Ticket site opened https://tickets.example.org [→ link]\n"
         f"    • Merged note [→]({_FERN}/13)\n"
+        f"    • Labelled link [→ source]({_FERN}/14)\n"
+        f"    • Template label [→ link]({_FERN}/15)\n"
         "- dash lines are not counted"
     )
-    assert count_unlinked_points(summary) == (3, 6)
+    assert count_unlinked_points(summary) == (3, 8)
 
 
 @pytest.mark.unit

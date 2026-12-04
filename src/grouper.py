@@ -40,9 +40,11 @@ _KEY_POINTS_HEADER_RE = re.compile(
 )
 _NUMBERED_EMOJI_PREFIX_RE = re.compile(r"(?<!\S)[1-9]️?⃣\s*")
 _TEMPLATE_TOKEN_RE = re.compile(
-    r"\[\s*(?:emoji|brief\s+(?:fact|subject)|brief|fact|subject|(?:(?:→|->)\s*)?(?:link|url))\s*\]\s*",
+    r"\[(?:emoji|brief\s+(?:fact|subject)|brief|fact|subject|link)\]\s*",
     re.IGNORECASE,
 )
+# Ends a line in the template, so it must not eat the newline; [→ link](url) is a real link.
+_TEMPLATE_LINK_RE = re.compile(r"[ \t]*\[\s*(?:→|->)\s*(?:link|url)\s*\](?!\()", re.IGNORECASE)
 
 
 def _strip_channel_summary_noise(summary: str) -> str:
@@ -59,6 +61,7 @@ def _strip_channel_summary_noise(summary: str) -> str:
     cleaned = _SECTION_TWO_SPLIT_RE.split(cleaned, maxsplit=1)[0]
     cleaned = _KEY_POINTS_HEADER_RE.sub("", cleaned)
     cleaned = _NUMBERED_EMOJI_PREFIX_RE.sub("", cleaned)
+    cleaned = _TEMPLATE_LINK_RE.sub("", cleaned)
     cleaned = _TEMPLATE_TOKEN_RE.sub("", cleaned)
     return cleaned.rstrip()
 

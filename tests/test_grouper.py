@@ -12,6 +12,7 @@ from src.grouper import (
     ExtractedBullet,
     _dedup_extracted,
     _quality_gate_filter,
+    _split_links,
     _strip_channel_summary_noise,
 )
 
@@ -943,6 +944,18 @@ class TestExtractorMessageUrls:
 
     def test_template_link_placeholder_is_stripped_before_extraction(self):
         assert _strip_channel_summary_noise("- 🚀 Launch [→ link]") == "- 🚀 Launch"
+
+    def test_template_link_placeholders_keep_line_breaks(self):
+        summary = "- 🛰 Probe launched [→ link]\n- 🌉 Bridge reopened [→ url]\n- 🚌 Bus [→ link]"
+        assert _strip_channel_summary_noise(summary) == (
+            "- 🛰 Probe launched\n- 🌉 Bridge reopened\n- 🚌 Bus"
+        )
+
+    def test_link_text_with_real_url_is_not_a_placeholder(self):
+        summary = f"- 🛰 Probe launched [→ link]({_ORBIT_URL}/101)"
+        cleaned = _strip_channel_summary_noise(summary)
+        assert cleaned == summary
+        assert _split_links(cleaned) == ("- 🛰 Probe launched", [f"{_ORBIT_URL}/101"])
 
     def test_extractor_prompt_asks_for_urls_field(self, grouper):
         system = grouper._build_extractor_prompt(_ORBIT, "- x")[0]["content"]

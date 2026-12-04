@@ -24,8 +24,8 @@ _URL_SPAN_RE = re.compile(r"https?://[^\s\]]+")
 _LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*(?:\](?:\([^)\n]*\)?)?)?")
 _POINT_LINE_RE = re.compile(r"^\s*(?:[1-9]️?⃣|•)")
 _SECTION_HEADER_TAIL_RE = re.compile(r"(?:^|\n)[ \t]*(?:📌|📎)[^\n]*:\s*$")
-# [→ url], [→ url, url], [→](url) or [→ url](url) with a real URL inside
-_LINKED_MARKER_RE = re.compile(r"\[\s*(?:→|->)(?:[^\]\n]*https?://|\s*\]\(\s*https?://)")
+# [→ url], [→ url, url], [→](url), [→ url](url) or [→ text](url) with a real URL inside
+_LINKED_MARKER_RE = re.compile(r"\[\s*(?:→|->)(?:[^\]\n]*https?://|[^\]\n]*\]\(\s*https?://)")
 
 
 def count_unlinked_points(summary: str) -> tuple[int, int]:
