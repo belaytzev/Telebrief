@@ -4,6 +4,7 @@ AI-powered summarizer using pluggable providers with configurable output languag
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,6 +19,24 @@ ERROR_SUMMARY_PREFIX = "Error processing channel"
 MAX_SUMMARY_CHARS = 3500
 _MINOR_OVERAGE_CHARS = 200  # truncate directly without retry for small overages
 _SUMMARY_CONCURRENCY = 10
+
+_URL_SPAN_RE = re.compile(r"https?://[^\s\]]+")
+_LINK_MARKER_SPAN_RE = re.compile(r"\[\s*(?:→|->)[^\]\n]*(?:\](?:\([^)\n]*\)?)?)?")
+_POINT_LINE_RE = re.compile(r"^\s*(?:[1-9]️?⃣|•)")
+_SECTION_HEADER_TAIL_RE = re.compile(r"(?:^|\n)[ \t]*(?:📌|📎)[^\n]*:\s*$")
+# [→ url], [→ url, url], [→](url), [→ url](url) or [→ text](url) with a real URL inside
+_LINKED_MARKER_RE = re.compile(r"\[\s*(?:→|->)(?:[^\]\n]*https?://|[^\]\n]*\]\(\s*https?://)")
+
+
+def count_unlinked_points(summary: str) -> tuple[int, int]:
+    """Return (points without a link, all points) for a channel summary.
+
+    A point is a line that starts with a keycap number (1️⃣) or •, so the
+    📎 Also: items count and section headers do not. A bare URL in the text
+    is not a message link; only a [→ url] marker counts.
+    """
+    points = [line for line in summary.splitlines() if _POINT_LINE_RE.match(line)]
+    return sum(1 for line in points if not _LINKED_MARKER_RE.search(line)), len(points)
 
 
 def _load_base_template(path: str) -> str:
@@ -205,6 +224,8 @@ SECTION 1 — Full summaries (most important posts, HARD CAP 5 bullets):
 - 1-2 sentences per bullet, max 150-200 characters each
 - Emoji at the start of each bullet
 - Be concise but informative
+- End each bullet with [→ link]: the exact link of its source message (after the last " | "); \
+add one [→ link] per message if the bullet merges several; omit it only if the message has no link
 
 SECTION 2 — 📎 Also: (every remaining post that passes the QUALITY GATE)
 - One line per post: • Brief subject [→ link] (omit [→ link] if no link in input for that message)
@@ -330,20 +351,36 @@ Messages (total: {actual_count}):
 
     @staticmethod
     def _truncate_at_sentence_boundary(text: str, max_chars: int) -> str:
-        """Truncate text at the last complete sentence within max_chars."""
+        """Truncate text at the last complete line, or else sentence, within max_chars.
+
+        A line end wins over a sentence end inside a point, so the kept points
+        keep all their [→ url] links. Never cuts inside a URL or a marker: the
+        dot in t.me is not a sentence end.
+        """
         if len(text) <= max_chars:
             return text
-        truncated = text[:max_chars]
-        # Find the last sentence-ending punctuation
-        last_period = -1
-        for i in range(len(truncated) - 1, -1, -1):
-            if truncated[i] in ".!?":
-                last_period = i
-                break
-        if last_period > 0:
-            return truncated[: last_period + 1]
-        # No sentence boundary found — hard truncate
-        return truncated
+        links = [(m.start(), m.end()) for m in _URL_SPAN_RE.finditer(text)]
+        links += [(m.start(), m.end()) for m in _LINK_MARKER_SPAN_RE.finditer(text)]
+
+        def tears_link(end: int) -> bool:
+            return any(start < end < stop for start, stop in links)
+
+        def line_end(end: int) -> bool:
+            if not (end < len(text) and text[end] == "\n"):
+                return False
+            return not _SECTION_HEADER_TAIL_RE.search(text[:end])
+
+        def sentence_end(end: int) -> bool:
+            nxt = text[end] if end < len(text) else ""
+            return text[end - 1] in ".!?" and (not nxt or nxt.isspace())
+
+        # A line end below half the limit would drop too much prose; a sentence end wins then.
+        for is_cut, floor in ((line_end, max_chars // 2), (sentence_end, 0), (line_end, 0)):
+            for end in range(max_chars, floor, -1):
+                if is_cut(end) and not tears_link(end) and text[:end].strip():
+                    return text[:end].rstrip()
+        end = min([max_chars] + [start for start, stop in links if start < max_chars < stop])
+        return text[:end].rstrip()
 
     def _format_messages_for_prompt(self, messages: List[Message], max_chars: int = 8000) -> str:
         """

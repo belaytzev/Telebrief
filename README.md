@@ -116,7 +116,7 @@ Message your bot in Telegram:
 
 ### Channel mode (`digest_mode: "channel"`, default)
 
-Summaries are grouped by source channel, each with a link to the channel:
+Summaries are grouped by source channel, each with a link to the channel. Every point ends with a link to the message it came from:
 
 ```markdown
 # 📊 Daily Digest - 02 May 2026
@@ -130,19 +130,22 @@ applying. Markets closed higher, and there is a self-hosting meetup this Friday.
 
 ## 💻 Tech News · [Open channel →](https://t.me/technews)
 
-- 🚀 **Framework 2.0 released**: faster builds, new plugin API
-- 🔐 **Security advisory**: patch for a popular web server
+1️⃣ 🚀 **Framework 2.0 released**: faster builds, new plugin API [→ https://t.me/technews/812]
+2️⃣ 🔐 **Security advisory**: patch for a popular web server [→ https://t.me/technews/815]
+
+📎 Also:
+• Self-hosting meetup on Friday [→ https://t.me/technews/820]
 
 ## 💰 Markets · [Open channel →](https://t.me/markets)
 
-- 📈 **Stocks close higher**: tech shares lead the rally
-- 🏦 **Rate decision**: central bank holds steady
+1️⃣ 📈 **Stocks close higher**: tech shares lead the rally [→ https://t.me/markets/301]
+2️⃣ 🏦 **Rate decision**: central bank holds steady [→ https://t.me/markets/304] [→ https://t.me/markets/305]
 
 ---
 📈 **Statistics**: 3 channels, 214 messages processed
 ```
 
-The AI writes each channel's bullet points from the prompt, so their layout differs a little between providers and models.
+The AI writes each channel's bullet points from the prompt, so their layout differs a little between providers and models. A point that merges several messages links to each of them. The model can still skip a link. The log then says how many points have no message link, for example `2 of 14 digest points have no message link (Markets: 2)`.
 
 ### Topic mode (`digest_mode: "digest"`)
 
@@ -161,6 +164,21 @@ digest_groups:
 
 Messages that fit none of them go into an automatic "Other" group.
 
+Each topic is one Telegram message. The source tag after a point links to the message the point came from. When the point has more sources, they follow as `[2]`, `[3]`. A point without a message link falls back to the channel link. Telegram shows a link preview of the first link in each topic message, so the card usually shows the source post of the first point:
+
+```markdown
+# 🎪 Events
+*02 May 2026*
+
+- 🚀 Framework 2.0 released: faster builds, new plugin API ([💻 Tech News, Dev Weekly](https://t.me/technews/812) [[2]](https://t.me/devweekly/77))
+- 🏠 Self-hosting meetup on Friday ([💻 Tech News](https://t.me/technews/820))
+- 🎤 Conference schedule published ([📺 City Events](https://t.me/cityevents))
+
+---
+📊 3 items
+⏱️ Last 24 hours
+```
+
 > All labels (header, statistics, bot commands) follow `output_language`. The example above is in `English`; the other values are `Russian` (default), `Spanish`, `German` and `French`.
 
 ### Cross-channel deduplication (`dedup_topics`)
@@ -176,7 +194,7 @@ settings:
       description: "Technology news and releases"
 ```
 
-If `TechCrunch` and `HackerNews` both report the same product launch, the digest shows one bullet point with `source: "TechCrunch, HackerNews"` instead of two.
+If `TechCrunch` and `HackerNews` both report the same product launch, the digest shows one bullet point with `source: "TechCrunch, HackerNews"` instead of two. The point keeps the message links of both channels.
 
 > **Note:** `dedup_topics` does nothing in `digest_mode: "channel"`, because deduplication happens while messages are grouped by topic.
 

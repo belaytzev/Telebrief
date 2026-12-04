@@ -18,7 +18,7 @@ from src.formatter import DigestFormatter
 from src.grouper import DigestGrouper
 from src.sender import DigestSender
 from src.storage import create_storage
-from src.summarizer import ERROR_SUMMARY_PREFIX, Summarizer
+from src.summarizer import ERROR_SUMMARY_PREFIX, Summarizer, count_unlinked_points
 from src.ui_strings import get_ui_strings
 from src.utils import split_message
 
@@ -303,6 +303,22 @@ async def _build_grouped_parts(
     return group_messages, summary_message
 
 
+def _log_unlinked_points(summaries: dict[str, str], logger: logging.Logger) -> None:
+    """Log at INFO how many channel-mode points have no message link."""
+    unlinked_total = points_total = 0
+    per_channel = []
+    for channel_name, summary in summaries.items():
+        unlinked, points = count_unlinked_points(summary)
+        unlinked_total += unlinked
+        points_total += points
+        if unlinked:
+            per_channel.append(f"{channel_name}: {unlinked}")
+    details = f" ({', '.join(per_channel)})" if per_channel else ""
+    logger.info(
+        "%d of %d digest points have no message link%s", unlinked_total, points_total, details
+    )
+
+
 async def _build_channel_parts(
     config: Config, logger: logging.Logger, hours: int
 ) -> Optional[tuple[list[tuple[str, str]], str]]:
@@ -329,6 +345,7 @@ async def _build_channel_parts(
         logger.warning("No valid channel messages to send")
         return None
 
+    _log_unlinked_points(valid_summaries, logger)
     summary_message = formatter.format_summary_message(
         total_channels=len(channel_messages), total_messages=total_messages, hours=hours
     )
