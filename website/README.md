@@ -139,12 +139,9 @@ Replace `public/logo.webp` with your own logo (256×256 px works well).
 npx playwright screenshot --channel chrome --viewport-size 1200,630 --wait-for-timeout 2000 "file://$PWD/og/og-image.html" public/og.png
 ```
 
-## Performance
+## Fonts
 
-- Lighthouse: 100/100 for Performance, Accessibility, Best Practices and SEO
-- Bundle size: under 50 KB gzipped
-- First Contentful Paint: under 0.5 s
-- Time to Interactive: under 1 s
+Schibsted Grotesk and JetBrains Mono are variable fonts from `@fontsource-variable/*`. The build copies them to `dist/assets`, so the site makes no request to a font CDN.
 
 ## Browser support
 

@@ -1,6 +1,7 @@
 """Tests for the DigestGrouper module."""
 
 import json
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from src.grouper import (
     ExtractedBullet,
     _dedup_extracted,
     _quality_gate_filter,
+    _split_links,
     _strip_channel_summary_noise,
 )
 
@@ -525,15 +527,36 @@ class TestExtractBulletsFromChannel:
         assert result[0].source_url == "https://t.me/technews"
 
     @pytest.mark.asyncio
-    async def test_empty_summary_skips_ai_call(self, grouper):
-        """Empty/whitespace-only summary returns [] without calling AI."""
+    async def test_empty_summary_skips_ai_call(self, grouper, mock_logger):
+        """Empty/whitespace-only summary returns None and logs why, without calling AI."""
         result = await grouper._extract_bullets_from_channel(
             channel_name="Empty",
             summary="   \n  ",
             source_url="",
         )
-        assert result == []
+        assert result is None
         grouper.provider.chat_completion.assert_not_called()
+        assert _logged(mock_logger.info) == [
+            "No bullets extracted from Empty (summary empty after noise stripping)"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_partially_malformed_response_keeps_valid_items(self, grouper, mock_logger):
+        """Valid items survive next to malformed ones, and the drop is logged at INFO."""
+        grouper.provider.chat_completion.return_value = json.dumps(
+            [{"point": _CH2_BULLET}, {"point": None}, {"text": "no point key"}]
+        )
+
+        result = await grouper._extract_bullets_from_channel(
+            channel_name="Mixed", summary="- news", source_url=""
+        )
+
+        assert result is not None
+        assert [b.point for b in result] == [_CH2_BULLET]
+        assert _logged(mock_logger.info) == [
+            "Extractor for Mixed returned 2 item(s) without a usable 'point'"
+        ]
+        assert mock_logger.warning.call_args_list == []
 
 
 class TestExtractAllBullets:
@@ -548,7 +571,7 @@ class TestExtractAllBullets:
             json.dumps([{"point": "📰 News B"}]),
         ]
 
-        result = await grouper._extract_all_bullets(
+        result, counts = await grouper._extract_all_bullets(
             channel_summaries={
                 "Ch1": "- 🤖 News A",
                 "Ch2": "- 📰 News B",
@@ -559,6 +582,7 @@ class TestExtractAllBullets:
         assert len(result) == 2
         sources = {b.source for b in result}
         assert sources == {"Ch1", "Ch2"}
+        assert counts == {"Ch1": 1, "Ch2": 1}
         assert grouper.provider.chat_completion.call_count == 2
 
     @pytest.mark.asyncio
@@ -569,7 +593,7 @@ class TestExtractAllBullets:
             json.dumps([{"point": "📰 Survived"}]),
         ]
 
-        result = await grouper._extract_all_bullets(
+        result, counts = await grouper._extract_all_bullets(
             channel_summaries={"Bad": "- broken", "Good": "- 📰 Survived"},
             channel_urls={},
         )
@@ -577,6 +601,33 @@ class TestExtractAllBullets:
         assert len(result) == 1
         assert result[0].point == "📰 Survived"
         assert result[0].source == "Good"
+        assert counts == {"Good": 1}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "not json at all",
+            json.dumps({"point": "dict instead of list"}),
+            json.dumps([{"text": "no point key"}, "bare string"]),
+            json.dumps([{"point": ""}, {"point": None}, {"point": "   "}]),
+        ],
+        ids=["json-parse-failure", "non-list", "items-without-point", "empty-or-null-point"],
+    )
+    async def test_unusable_response_excluded_from_counts(self, grouper, response):
+        """Unusable extractor output is a failure, not a channel with 0 bullets."""
+        grouper.provider.chat_completion.side_effect = [
+            response,
+            json.dumps([]),
+        ]
+
+        result, counts = await grouper._extract_all_bullets(
+            channel_summaries={"Bad": "- broken", "Empty": "- 📰 nothing useful"},
+            channel_urls={},
+        )
+
+        assert result == []
+        assert counts == {"Empty": 0}
 
 
 class TestDedupExtracted:
@@ -649,52 +700,496 @@ class TestClassifyBullets:
         grouper.provider.chat_completion.assert_not_called()
 
 
+_CH1_BULLET = "🎪 OpenAI DevDay 2026 announced for 12 March in San Francisco"
+_CH2_BULLET = "📰 ECB raised the key rate to 3.5% on Thursday"
+_CH2_BULLET_2 = "📰 Bundesbank cut its 2027 growth forecast to 0.8%"
+_LOW_SIGNAL_BULLET = "🙂 просто картинка"
+_SUMMARIES = {"Ch1": "- events summary", "Ch2": "- news summary"}
+
+
+def _provider_by_channel(extractor_replies: dict, classifier_reply: dict):
+    """chat_completion side_effect: extractor reply chosen by channel name, then classifier."""
+
+    def _side_effect(messages, **kwargs):
+        if messages[0]["content"].startswith("You are a classification assistant"):
+            return json.dumps(classifier_reply)
+        match = re.search(r'<channel_summary source="([^"]+)">', messages[1]["content"])
+        assert match is not None
+        reply = extractor_replies[match.group(1)]
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    return _side_effect
+
+
+def _logged(method) -> list[str]:
+    return [
+        c.args[0] % c.args[1:] if len(c.args) > 1 else str(c.args[0]) for c in method.call_args_list
+    ]
+
+
 class TestGrouperMissingChannelWarning:
-    """Tests for warning when input channels are missing from grouped output."""
+    """Tests for the reason given when input channels are missing from grouped output."""
+
+    async def _run(self, grouper, extractor_replies, classifier_reply, summaries=None):
+        grouper.provider.chat_completion.side_effect = _provider_by_channel(
+            extractor_replies, classifier_reply
+        )
+        with patch.object(
+            grouper, "_warn_missing_channels", wraps=grouper._warn_missing_channels
+        ) as spy:
+            await grouper.group_summaries(summaries or _SUMMARIES)
+        spy.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_logs_warning_when_input_channels_missing_from_output(self, grouper, mock_logger):
-        """Warning logged when some input channels have no points in the grouped output."""
-        # Only Events has a point from Ch1; Ch2 is missing entirely
-        ai_response = json.dumps(
-            {
-                "Events": [{"point": "Test event", "source": "Ch1"}],
-            }
-        )
-        grouper.provider.chat_completion.return_value = ai_response
-
-        await grouper.group_summaries(
-            {
-                "Ch1": "Summary about events",
-                "Ch2": "Summary about news",
-            }
+    async def test_summary_empty_after_noise_stripping_logs_own_info(self, grouper, mock_logger):
+        """A channel skipped before the extractor call says so, not 'no usable bullets returned'."""
+        await self._run(
+            grouper,
+            {"Ch1": json.dumps([{"point": _CH1_BULLET}])},
+            {"Events": [{"point": _CH1_BULLET, "source": "Ch1"}]},
+            summaries={"Ch1": "- events summary", "Ch2": "🚀 Recap\n📎 Also: minor stuff"},
         )
 
-        # Should log a warning about Ch2 being missing
-        warning_calls = [str(call) for call in mock_logger.warning.call_args_list]
-        assert any("Ch2" in w for w in warning_calls)
+        info = _logged(mock_logger.info)
+        assert "No bullets extracted from Ch2 (summary empty after noise stripping)" in info
+        assert not any("no usable bullets returned" in m for m in info)
+        assert mock_logger.warning.call_args_list == []
+        assert grouper.provider.chat_completion.call_count == 2
 
     @pytest.mark.asyncio
     async def test_no_warning_when_all_channels_represented(self, grouper, mock_logger):
-        """No missing-channel warning when all input channels appear in output."""
-        ai_response = json.dumps(
+        """No missing-channel log when all input channels appear in output."""
+        await self._run(
+            grouper,
             {
-                "Events": [{"point": "Event from Ch1", "source": "Ch1"}],
-                "News": [{"point": "News from Ch2", "source": "Ch2"}],
-            }
+                "Ch1": json.dumps([{"point": _CH1_BULLET}]),
+                "Ch2": json.dumps([{"point": _CH2_BULLET}]),
+            },
+            {
+                "Events": [{"point": _CH1_BULLET, "source": "Ch1"}],
+                "News": [{"point": _CH2_BULLET, "source": "Ch2"}],
+            },
         )
-        grouper.provider.chat_completion.return_value = ai_response
 
-        # Reset mock to clear any init warnings
-        mock_logger.warning.reset_mock()
+        assert mock_logger.warning.call_args_list == []
+        assert not any("No bullets extracted" in m for m in _logged(mock_logger.info))
 
+    @pytest.mark.asyncio
+    async def test_channel_with_zero_extracted_bullets_logs_info_not_warning(
+        self, grouper, mock_logger
+    ):
+        """Extractor returning [] is expected filtering: INFO, no WARNING."""
+        await self._run(
+            grouper,
+            {"Ch1": json.dumps([{"point": _CH1_BULLET}]), "Ch2": json.dumps([])},
+            {"Events": [{"point": _CH1_BULLET, "source": "Ch1"}]},
+        )
+
+        assert "No bullets extracted from Ch2 (no usable bullets returned)" in _logged(
+            mock_logger.info
+        )
+        assert mock_logger.warning.call_args_list == []
+
+    @pytest.mark.asyncio
+    async def test_bullets_dropped_by_classifier_log_warning_with_counts(
+        self, grouper, mock_logger
+    ):
+        """Bullets that survive extraction but vanish in classification keep the WARNING."""
+        await self._run(
+            grouper,
+            {
+                "Ch1": json.dumps([{"point": _CH1_BULLET}]),
+                "Ch2": json.dumps([{"point": _CH2_BULLET}, {"point": _CH2_BULLET_2}]),
+            },
+            {"Events": [{"point": _CH1_BULLET, "source": "Ch1"}]},
+        )
+
+        assert _logged(mock_logger.warning) == [
+            "Classifier left 2 bullet(s) out of the digest: b2, b3",
+            "Input channels missing from grouped output: Ch2 (extracted 2, after quality gate 2)",
+        ]
+        assert not any("No bullets extracted" in m for m in _logged(mock_logger.info))
+
+    @pytest.mark.asyncio
+    async def test_bullets_dropped_by_quality_gate_log_warning_with_counts(
+        self, grouper, mock_logger
+    ):
+        """Bullets removed by the deterministic quality gate show 0 after that stage."""
+        await self._run(
+            grouper,
+            {
+                "Ch1": json.dumps([{"point": _CH1_BULLET}]),
+                "Ch2": json.dumps([{"point": _LOW_SIGNAL_BULLET}]),
+            },
+            {"Events": [{"point": _CH1_BULLET, "source": "Ch1"}]},
+        )
+
+        assert _logged(mock_logger.warning) == [
+            "Input channels missing from grouped output: Ch2 (extracted 1, after quality gate 0)"
+        ]
+        assert not any("No bullets extracted" in m for m in _logged(mock_logger.info))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "ch2_reply",
+        [
+            "not json at all",
+            json.dumps({"point": "dict instead of list"}),
+            json.dumps([{"text": "no point key"}, "bare string"]),
+            json.dumps([{"point": ""}, {"point": None}]),
+            RuntimeError("API down"),
+        ],
+        ids=[
+            "json-parse-failure",
+            "non-list",
+            "items-without-point",
+            "empty-or-null-point",
+            "extractor-exception",
+        ],
+    )
+    async def test_extractor_failure_not_reported_as_empty_or_missing(
+        self, grouper, mock_logger, ch2_reply
+    ):
+        """A failed extraction is logged once by the extractor, not again as missing/empty."""
+        await self._run(
+            grouper,
+            {"Ch1": json.dumps([{"point": _CH1_BULLET}]), "Ch2": ch2_reply},
+            {"Events": [{"point": _CH1_BULLET, "source": "Ch1"}]},
+        )
+
+        assert not any("No bullets extracted" in m for m in _logged(mock_logger.info))
+        assert not any("missing from grouped output" in m for m in _logged(mock_logger.warning))
+        failure_logs = _logged(mock_logger.warning) + _logged(mock_logger.error)
+        assert any("Ch2" in m for m in failure_logs)
+
+
+# --- Message links (Telebrief#67) ---
+
+_ORBIT = "Orbit Wire"
+_LUMEN = "Lumen Desk"
+_ORBIT_URL = "https://t.me/orbitwire"
+_LUMEN_URL = "https://t.me/lumendesk"
+_LAUNCH = "🚀 Kestrel-9 rocket reached orbit on its third test flight"
+
+
+class TestExtractorMessageUrls:
+    """Pass 2a returns message links as a field and keeps them out of point."""
+
+    async def _extract(self, grouper, items):
+        grouper.provider.chat_completion.return_value = json.dumps(items)
+        return await grouper._extract_bullets_from_channel(
+            channel_name=_ORBIT, summary="- launch", source_url=_ORBIT_URL
+        )
+
+    async def test_urls_list_becomes_message_urls(self, grouper):
+        result = await self._extract(
+            grouper,
+            [{"point": _LAUNCH, "urls": [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]}],
+        )
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+        assert result[0].source_url == _ORBIT_URL
+
+    async def test_url_string_is_accepted(self, grouper):
+        result = await self._extract(grouper, [{"point": _LAUNCH, "url": f"{_ORBIT_URL}/101"}])
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_markers_left_in_point_are_cut_out(self, grouper):
+        point = f"{_LAUNCH} [→ {_ORBIT_URL}/101] [→ {_ORBIT_URL}/102]"
+        result = await self._extract(grouper, [{"point": point, "urls": [f"{_ORBIT_URL}/101"]}])
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+
+    async def test_without_urls_message_urls_is_empty(self, grouper):
+        result = await self._extract(grouper, [{"point": _LAUNCH}])
+        assert result[0].message_urls == []
+
+    async def test_non_url_values_are_dropped(self, grouper):
+        result = await self._extract(
+            grouper, [{"point": f"{_LAUNCH} [→ link]", "urls": ["link", 42, "javascript:x"]}]
+        )
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == []
+
+    async def test_point_with_only_a_link_is_malformed(self, grouper):
+        result = await self._extract(grouper, [{"point": f"[→ {_ORBIT_URL}/101]"}])
+        assert result is None
+
+    async def test_comma_joined_url_string_is_split(self, grouper):
+        result = await self._extract(
+            grouper,
+            [{"point": _LAUNCH, "url": f"{_ORBIT_URL}/101, {_ORBIT_URL}/102"}],
+        )
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+
+    async def test_markdown_link_marker_is_cut_out(self, grouper):
+        result = await self._extract(grouper, [{"point": f"{_LAUNCH} [→]({_ORBIT_URL}/101)"}])
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_mixed_link_marker_is_cut_out_whole(self, grouper):
+        result = await self._extract(
+            grouper, [{"point": f"{_LAUNCH} [→ {_ORBIT_URL}/101]({_ORBIT_URL}/101)"}]
+        )
+        assert result[0].point == _LAUNCH
+        assert result[0].message_urls == [f"{_ORBIT_URL}/101"]
+
+    async def test_arrow_bracket_without_url_stays_in_text(self, grouper):
+        point = "📈 Key rate moved [→ 3.5%] on Thursday"
+        result = await self._extract(grouper, [{"point": point}])
+        assert result[0].point == point
+        assert result[0].message_urls == []
+
+    def test_template_link_placeholder_is_stripped_before_extraction(self):
+        assert _strip_channel_summary_noise("- 🚀 Launch [→ link]") == "- 🚀 Launch"
+
+    def test_template_link_placeholders_keep_line_breaks(self):
+        summary = "- 🛰 Probe launched [→ link]\n- 🌉 Bridge reopened [→ url]\n- 🚌 Bus [→ link]"
+        assert _strip_channel_summary_noise(summary) == (
+            "- 🛰 Probe launched\n- 🌉 Bridge reopened\n- 🚌 Bus"
+        )
+
+    def test_link_text_with_real_url_is_not_a_placeholder(self):
+        summary = f"- 🛰 Probe launched [→ link]({_ORBIT_URL}/101)"
+        cleaned = _strip_channel_summary_noise(summary)
+        assert cleaned == summary
+        assert _split_links(cleaned) == ("- 🛰 Probe launched", [f"{_ORBIT_URL}/101"])
+
+    def test_extractor_prompt_asks_for_urls_field(self, grouper):
+        system = grouper._build_extractor_prompt(_ORBIT, "- x")[0]["content"]
+        assert '"urls"' in system
+        assert "Preserve any links" not in system
+
+
+class TestLinksDoNotLeakIntoGateOrDedup:
+    def test_link_marker_is_not_a_concrete_entity(self):
+        bullets = [ExtractedBullet(point="🙂 просто фото [→ https://t.me/orbitwire/7]", source="C")]
+        assert _quality_gate_filter(bullets) == []
+
+    def test_dedup_merges_two_channels_and_both_links(self):
+        short = ExtractedBullet(
+            point="🚀 Kestrel-9 reached orbit",
+            source=_ORBIT,
+            source_url=_ORBIT_URL,
+            message_urls=[f"{_ORBIT_URL}/101"],
+        )
+        longer = ExtractedBullet(
+            point="🚀 Kestrel-9 reached orbit ",  # same normalized text, longer raw text
+            source=_LUMEN,
+            source_url=_LUMEN_URL,
+            message_urls=[f"{_LUMEN_URL}/55", f"{_ORBIT_URL}/101"],
+        )
+        [merged] = _dedup_extracted([short, longer])
+        assert merged.source == f"{_LUMEN}, {_ORBIT}"
+        assert merged.source_url == _LUMEN_URL
+        assert merged.message_urls == [f"{_LUMEN_URL}/55", f"{_ORBIT_URL}/101"]
+
+    def test_dedup_ignores_link_markers_in_text(self):
+        bullets = [
+            ExtractedBullet(point=f"{_LAUNCH} [→ {_ORBIT_URL}/101]", source=_ORBIT),
+            ExtractedBullet(point=f"{_LAUNCH} [→ {_LUMEN_URL}/55]", source=_LUMEN),
+        ]
+        assert len(_dedup_extracted(bullets)) == 1
+
+
+class TestClassifierMessageUrls:
+    """Pass 2b keeps each bullet's links through a short id."""
+
+    _BULLETS = [
+        ExtractedBullet(
+            point=_LAUNCH, source=_ORBIT, source_url=_ORBIT_URL, message_urls=[f"{_ORBIT_URL}/101"]
+        ),
+        ExtractedBullet(
+            point=_LAUNCH, source=_LUMEN, source_url=_LUMEN_URL, message_urls=[f"{_LUMEN_URL}/55"]
+        ),
+    ]
+
+    async def _classify(self, grouper, response, bullets=None):
+        grouper.provider.chat_completion.return_value = json.dumps(response)
+        groups = grouper._build_group_definitions()
+        return await grouper._classify_bullets(bullets or self._BULLETS, groups)
+
+    def test_prompt_sends_short_ids(self, grouper):
+        groups = grouper._build_group_definitions()
+        user = grouper._build_classifier_prompt(self._BULLETS, groups)[1]["content"]
+        assert '"id": "b1"' in user
+        assert '"id": "b2"' in user
+        assert "https://" not in user
+
+    async def test_id_maps_back_to_links(self, grouper):
+        result = await self._classify(
+            grouper, {"Events": [{"id": "b2", "point": "rewritten by model", "source": "?"}]}
+        )
+        [point] = result["Events"]
+        assert point.point == _LAUNCH
+        assert point.source == _LUMEN
+        assert point.message_urls == [f"{_LUMEN_URL}/55"]
+
+    async def test_without_id_matches_text_and_source(self, grouper):
+        result = await self._classify(grouper, {"Events": [{"point": _LAUNCH, "source": _LUMEN}]})
+        assert result["Events"][0].message_urls == [f"{_LUMEN_URL}/55"]
+
+    async def test_without_id_unique_text_matches(self, grouper):
+        result = await self._classify(
+            grouper,
+            {"Events": [{"point": _LAUNCH.upper(), "source": "Unknown"}]},
+            self._BULLETS[:1],
+        )
+        [point] = result["Events"]
+        assert point.message_urls == [f"{_ORBIT_URL}/101"]
+        assert point.source == _ORBIT
+        assert point.source_url == _ORBIT_URL
+
+    async def test_id_that_contradicts_text_is_resolved_by_text(self, grouper, mock_logger):
+        rate = ExtractedBullet(
+            point=_CH2_BULLET, source=_LUMEN, source_url=_LUMEN_URL, message_urls=["u-rate"]
+        )
+        bullets = [self._BULLETS[0], rate]
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [{"id": "b1", "point": _LAUNCH, "source": _ORBIT}],
+                "News": [{"id": "b1", "point": _CH2_BULLET, "source": _LUMEN}],
+            },
+            bullets,
+        )
+        assert [p.point for p in result["Events"]] == [_LAUNCH]
+        [news] = result["News"]
+        assert news.point == _CH2_BULLET
+        assert news.message_urls == ["u-rate"]
+        assert mock_logger.warning.call_args_list == []
+
+    async def test_rewritten_text_keeps_id_and_logs_one_line(self, grouper, mock_logger):
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [
+                    {"id": "b1", "point": "paraphrased launch", "source": _ORBIT},
+                    {"id": "b2", "point": "translated launch", "source": _LUMEN},
+                ]
+            },
+        )
+        assert [p.message_urls for p in result["Events"]] == [
+            [f"{_ORBIT_URL}/101"],
+            [f"{_LUMEN_URL}/55"],
+        ]
+        assert mock_logger.warning.call_args_list == []
+        assert _logged(mock_logger.info) == [
+            "Classifier rewrote the text of 2 bullet(s); kept them by id"
+        ]
+
+    async def test_point_with_only_a_link_and_no_id_is_malformed(self, grouper, mock_logger):
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [
+                    {"point": f"[→ {_ORBIT_URL}/101]", "source": _ORBIT},
+                    {"id": "b1", "point": _LAUNCH, "source": _ORBIT},
+                ]
+            },
+        )
+        assert [p.point for p in result["Events"]] == [_LAUNCH]
+        assert _logged(mock_logger.warning) == [
+            "Dropped 1 malformed item(s) from group 'Events'",
+            "Classifier left 1 bullet(s) out of the digest: b2",
+        ]
+
+    async def test_id_wins_when_its_text_names_a_bullet_already_placed(self, grouper, mock_logger):
+        rate = ExtractedBullet(
+            point=_CH2_BULLET, source=_LUMEN, source_url=_LUMEN_URL, message_urls=["u-rate"]
+        )
+        bullets = [self._BULLETS[0], rate]
+        result = await self._classify(
+            grouper,
+            {
+                "Events": [
+                    {"id": "b2", "point": _CH2_BULLET, "source": _LUMEN},
+                    {"id": "b1", "point": _CH2_BULLET, "source": _LUMEN},
+                ]
+            },
+            bullets,
+        )
+        assert [p.point for p in result["Events"]] == [_CH2_BULLET, _LAUNCH]
+        assert mock_logger.warning.call_args_list == []
+
+    async def test_bullet_left_out_by_classifier_is_named(self, grouper, mock_logger):
+        await self._classify(grouper, {"Events": [{"id": "b1"}]})
+        assert _logged(mock_logger.warning) == ["Classifier left 1 bullet(s) out of the digest: b2"]
+
+    async def test_unmatched_point_falls_back_to_channel_url(self, grouper):
+        result = await self._classify(
+            grouper, {"Events": [{"point": "🛰 Something else entirely", "source": _ORBIT}]}
+        )
+        [point] = result["Events"]
+        assert point.message_urls == []
+        assert point.source_url == _ORBIT_URL
+
+    async def test_ambiguous_text_without_source_gets_no_links(self, grouper):
+        result = await self._classify(
+            grouper, {"Events": [{"point": _LAUNCH, "source": "Unknown"}]}
+        )
+        assert result["Events"][0].message_urls == []
+
+
+class TestUnlinkedPointCounter:
+    async def test_group_summaries_logs_points_without_link(self, grouper, mock_logger):
+        grouper.provider.chat_completion.side_effect = [
+            json.dumps([{"point": _LAUNCH, "urls": [f"{_ORBIT_URL}/101"]}]),
+            json.dumps([{"point": _CH2_BULLET}]),
+            json.dumps({"Events": [{"id": "b1"}], "News": [{"id": "b2"}]}),
+        ]
         await grouper.group_summaries(
-            {
-                "Ch1": "Summary about events",
-                "Ch2": "Summary about news",
-            }
+            {_ORBIT: "- launch", _LUMEN: "- rate"},
+            {_ORBIT: _ORBIT_URL, _LUMEN: _LUMEN_URL},
         )
+        assert "1 of 2 digest points have no message link" in _logged(mock_logger.info)
 
-        # No warning about missing channels
-        warning_calls = [str(call) for call in mock_logger.warning.call_args_list]
-        assert not any("missing" in w.lower() for w in warning_calls)
+    async def test_fallback_group_counts_too(self, grouper, mock_logger):
+        grouper.provider.chat_completion.side_effect = [
+            json.dumps([{"point": _LAUNCH}]),
+            "not json",
+        ]
+        await grouper.group_summaries({_ORBIT: f"• {_LAUNCH} [→ {_ORBIT_URL}/101]\n• plain"})
+        assert "1 of 2 digest points have no message link" in _logged(mock_logger.info)
+
+
+class TestFallbackGroupLinks:
+    def test_fallback_moves_markers_into_message_urls(self, grouper):
+        summary = (
+            f"1️⃣ {_LAUNCH} [→ {_ORBIT_URL}/101] [→ {_ORBIT_URL}/102]\n"
+            "• Pad repairs finished\n"
+            "• Crew rotation announced\n"
+            f"[→ {_ORBIT_URL}/103]"
+        )
+        result = grouper._build_fallback_group({_ORBIT: summary}, {_ORBIT: _ORBIT_URL})
+        points = next(iter(result.values()))
+        assert [p.point for p in points] == [
+            f"1️⃣ {_LAUNCH}",
+            "Pad repairs finished",
+            "Crew rotation announced",
+        ]
+        assert points[0].message_urls == [f"{_ORBIT_URL}/101", f"{_ORBIT_URL}/102"]
+        assert points[1].message_urls == []
+        assert points[1].source_url == _ORBIT_URL
+        assert points[2].message_urls == [f"{_ORBIT_URL}/103"]
+
+    def test_fallback_marker_line_does_not_cross_channels(self, grouper):
+        result = grouper._build_fallback_group(
+            {_ORBIT: "• Pad repairs finished", _LUMEN: f"[→ {_LUMEN_URL}/9]\n• Rate held"}
+        )
+        points = next(iter(result.values()))
+        assert [(p.source, p.message_urls) for p in points] == [(_ORBIT, []), (_LUMEN, [])]
+
+    def test_fallback_skips_recap_and_section_headers(self, grouper):
+        summary = (
+            "🚀 Orbit Wire: a launch day\n\n"
+            "📌 Key points:\n"
+            f"1️⃣ {_LAUNCH} [→ {_ORBIT_URL}/101]\n\n"
+            "📎 Also:\n"
+            f"• Pad repairs finished [→ {_ORBIT_URL}/102]"
+        )
+        result = grouper._build_fallback_group({_ORBIT: summary})
+        points = next(iter(result.values()))
+        assert [p.point for p in points] == [f"1️⃣ {_LAUNCH}", "Pad repairs finished"]

@@ -13,6 +13,7 @@ from src.summarizer import (  # isort: skip
     SYSTEM_PROMPT_TEMPLATE,
     _DEFAULT_TEMPLATE_PATH,
     _load_base_template,
+    count_unlinked_points,
 )
 from src.ai_providers import TokenBudgetExhaustedError  # isort: skip
 
@@ -857,3 +858,110 @@ async def test_channel_with_group_uses_base_group_and_channel_prompt_extra(
     assert "Channel hint." in system_prompt
     # group before channel in composition order
     assert system_prompt.index("Group hint.") < system_prompt.index("Channel hint.")
+
+
+_FERN = "https://t.me/fernvalley"
+
+
+@pytest.mark.unit
+def test_prompts_ask_for_a_link_on_every_point():
+    assert "only embed links for the most important" not in SYSTEM_PROMPT_TEMPLATE
+    assert "1️⃣ [emoji] [brief fact, numbers, names] [→ link]" in SYSTEM_PROMPT_TEMPLATE
+
+
+@pytest.mark.unit
+def test_count_unlinked_points_counts_numbered_and_also_lines():
+    summary = (
+        "🚀 Fern Valley: a quiet day\n\n"
+        "📌 Key points:\n"
+        f"    1️⃣ 🌉 Bridge reopened after repairs [→ {_FERN}/10]\n"
+        "    2️⃣ 🚌 New bus timetable from Monday\n\n"
+        "📎 Also:\n"
+        f"    • Library hours [→ {_FERN}/12]\n"
+        "    • Farmers market moved\n"
+        f"    • Ticket site opened https://tickets.example.org [→ link]\n"
+        f"    • Merged note [→]({_FERN}/13)\n"
+        f"    • Labelled link [→ source]({_FERN}/14)\n"
+        f"    • Template label [→ link]({_FERN}/15)\n"
+        "- dash lines are not counted"
+    )
+    assert count_unlinked_points(summary) == (3, 8)
+
+
+@pytest.mark.unit
+def test_truncation_does_not_cut_inside_a_link():
+    # The only '.' before the limit sits inside t.me; the old code cut there.
+    text = f"1️⃣ 🌉 Bridge reopened [→ {_FERN}/10]\n2️⃣ 🚌 Bus timetable changed [→ {_FERN}/11]"
+    limit = text.index("/11") + 2
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == f"1️⃣ 🌉 Bridge reopened [→ {_FERN}/10]"
+
+
+@pytest.mark.unit
+def test_truncation_does_not_stop_after_a_marker_mid_line():
+    text = f"Bridge reopened. More text here [→ {_FERN}/10] and a long tail without end"
+    limit = text.index("] and") + 6
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == "Bridge reopened."
+
+
+@pytest.mark.unit
+def test_truncation_keeps_all_links_of_a_merged_point():
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→ {_FERN}/10]"
+    text = f"{first}\n2️⃣ Two posts merged here [→ {_FERN}/11] [→ {_FERN}/12]"
+    limit = text.index(f"[→ {_FERN}/12]") + 1
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
+def test_truncation_prefers_line_end_over_sentence_inside_a_point():
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→ {_FERN}/10]"
+    text = f"{first}\n2️⃣ Fact one. Fact two [→ {_FERN}/11]"
+    limit = text.index("Fact two") + 4
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
+def test_truncation_keeps_markdown_link_marker_whole():
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→]({_FERN}/10)"
+    text = f"{first}\n2️⃣ Next point [→]({_FERN}/11)"
+    limit = text.index("fernvalley/11")
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
+def test_truncation_short_line_end_loses_to_sentence_end():
+    text = "🚀 Header\n" + "Long prose sentence. " * 10 + "tail without end " * 5
+    limit = len(text) - 20
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result.endswith("Long prose sentence.")
+    assert len(result) > limit // 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("header", ["📎 Also:", "📌 Key points:"])
+def test_truncation_does_not_end_on_a_section_header(header):
+    first = f"1️⃣ 🌉 Bridge reopened after a long repair season [→ {_FERN}/10]"
+    text = f"{first}\n\n{header}\n• Library hours changed for the whole winter [→ {_FERN}/12]"
+    limit = text.index("whole")
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == first
+
+
+@pytest.mark.unit
+def test_truncation_hard_cut_backs_off_from_a_link():
+    text = f"no sentence end here [→ {_FERN}/10]"
+    limit = text.index("fernvalley")
+    result = Summarizer._truncate_at_sentence_boundary(text, limit)
+
+    assert result == "no sentence end here"

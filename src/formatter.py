@@ -14,6 +14,8 @@ from src.summarizer import ERROR_SUMMARY_PREFIX
 from src.ui_strings import get_month_names, get_ui_strings
 
 _CHANNEL_URL_RE = re.compile(r"^https://t\.me/(?:c/\d+|[^/]{2,})$")
+# "[→ link]" copied from the prompt template when the message had no link
+_LINK_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\s*(?:→|->)\s*(?:link|url)?\s*\](?!\()", re.IGNORECASE)
 
 
 class DigestFormatter:
@@ -240,7 +242,7 @@ class DigestFormatter:
         parts.append(header)
 
         # Summary
-        parts.append(summary)
+        parts.append(_LINK_PLACEHOLDER_RE.sub("", summary))
 
         # Statistics for this channel
         if self.include_stats:
@@ -305,6 +307,16 @@ class DigestFormatter:
         }
         return mapping.get(name_lower, "📌")
 
+    def _source_tag(self, p: GroupedPoint) -> str:
+        """Source label linked to the first message; more messages follow as [2], [3]."""
+        label = f"{self._pick_emoji(p.source)} {p.source}" if p.source else ""
+        first_url = p.message_urls[0] if p.message_urls else p.source_url
+        if not first_url:
+            return f" ({label})" if label else ""
+        links = [f"[{label or '→'}]({first_url})"]
+        links += [f"[[{n}]]({url})" for n, url in enumerate(p.message_urls[1:], 2)]
+        return f" ({' '.join(links)})"
+
     def format_group_message(
         self, group_name: str, points: List[GroupedPoint], hours: int = 24
     ) -> str:
@@ -330,15 +342,7 @@ class DigestFormatter:
 
         # Bullet points with source attribution
         for p in points:
-            if p.source and p.source_url:
-                emoji = self._pick_emoji(p.source)
-                source_tag = f" ([{emoji} {p.source}]({p.source_url}))"
-            elif p.source:
-                emoji = self._pick_emoji(p.source)
-                source_tag = f" ({emoji} {p.source})"
-            else:
-                source_tag = ""
-            parts.append(f"- {p.point}{source_tag}")
+            parts.append(f"- {p.point}{self._source_tag(p)}")
 
         # Stats footer
         if self.include_stats:

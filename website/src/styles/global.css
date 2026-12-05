@@ -20,8 +20,8 @@
   --shadow-panel: 0 24px 48px -16px rgb(0 0 0 / 0.55), 0 2px 6px rgb(0 0 0 / 0.3);
   --nav-bg:       rgb(20 19 16 / 0.88);
 
-  --font-sans: 'Schibsted Grotesk', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --font-sans: 'Schibsted Grotesk Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
 
   --fs-xs:   0.8125rem;
   --fs-sm:   0.9375rem;
