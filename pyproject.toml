@@ -15,7 +15,7 @@ dependencies = [
     "python-telegram-bot>=20.0",
     "pyyaml>=6.0",
     "qrcode>=8.2",
-    "telethon>=1.34.0",
+    "telethon>=1.34.0,<2",
     "uvicorn>=0.30.0",
 ]
 

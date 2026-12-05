@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from dotenv import dotenv_values
+from telethon import TelegramClient
 from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
 from telethon.tl import types
+from telethon.tl.custom.qrlogin import QRLogin
 
 from src.config_loader import load_config
 from src.setup_wizard import (
@@ -278,6 +280,28 @@ async def test_sign_in_user_offers_choice_again_after_qr_gives_up(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_sign_in_with_code_keeps_asking_2fa_password_after_start_gives_up(monkeypatch):
+    client = make_unauthorized_client(
+        start=AsyncMock(side_effect=PasswordHashInvalidError(request=None))
+    )
+    monkeypatch.setattr("src.setup_wizard.getpass.getpass", lambda _: "right")
+
+    assert await sign_in_with_code(client) is True
+
+    client.start.assert_awaited_once()
+    client.sign_in.assert_awaited_once_with(password="right")
+
+
+@pytest.mark.unit
+def test_telethon_still_has_the_private_qr_login_parts():
+    """finish_accepted_token relies on these; mocks in the QR tests would hide a rename."""
+    assert hasattr(TelegramClient, "_switch_dc")
+    assert hasattr(TelegramClient, "_on_login")
+    assert hasattr(QRLogin(SimpleNamespace(api_id=1, api_hash="h"), []), "_resp")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_sign_in_with_code_empty_code_returns_to_choice(monkeypatch):
     async def start(**kwargs):
         kwargs["code_callback"]()
@@ -305,7 +329,7 @@ def test_print_qr_sets_explicit_colors_on_a_terminal(monkeypatch):
 def test_qr_wait_seconds_is_bounded_against_clock_skew():
     now = datetime.now(UTC)
     assert qr_wait_seconds(now - timedelta(hours=1)) == 5
-    assert qr_wait_seconds(now + timedelta(hours=1)) == 60
+    assert qr_wait_seconds(now + timedelta(hours=1)) == 30
     assert 20 < qr_wait_seconds(now + timedelta(seconds=30)) <= 30
 
 

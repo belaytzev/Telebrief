@@ -30,8 +30,9 @@ CONFIG_HEADER = (
 PROVIDER_KEY_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 LOGIN_QR = "QR code (scan with Telegram on your phone)"
 LOGIN_CODE = "Login code (Telegram sends it to your apps)"
-# Bounds for the wait computed from the token's expiry, in case the local clock is skewed.
-QR_WAIT_SECONDS = (5, 60)
+# Bounds for the wait computed from the token's expiry, in case the local clock is skewed;
+# the upper one is the token's lifetime, so an expired code never stays on screen.
+QR_WAIT_SECONDS = (5, 30)
 QR_LOGIN_SECONDS = 300
 
 
@@ -207,7 +208,7 @@ async def sign_in_with_qr(client: TelegramClient) -> bool:
             if await finish_accepted_token(client, qr._resp):
                 return True
             if time.monotonic() >= deadline:
-                print("  ✗ The QR code wasn't scanned in 5 minutes")
+                print(f"  ✗ The QR code wasn't scanned in {QR_LOGIN_SECONDS // 60} minutes")
                 return False
             print("  ✗ The QR code above has expired. Scan the new one below.")
     except SessionPasswordNeededError:
@@ -224,6 +225,11 @@ async def sign_in_with_code(client: TelegramClient) -> bool:
             return True
         except SwitchLoginMethod:
             return False
+        # start() stops after three wrong passwords, but the accepted code stays valid
+        except PasswordHashInvalidError:
+            print("  ✗ Wrong password, try again")
+            await ask_2fa_password(client)
+            return True
         # start() gives up for good once a code expires (ValueError) or is wrong three times
         except (ValueError, RuntimeError):
             print("  ✗ The login code expired or was wrong, requesting a new one")
