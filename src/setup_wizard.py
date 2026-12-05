@@ -4,7 +4,8 @@ import asyncio
 import getpass
 import os
 import sys
-from datetime import datetime
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,6 +16,7 @@ from telegram import Bot
 from telegram.error import TelegramError
 from telethon import TelegramClient
 from telethon.errors import ApiIdInvalidError, PasswordHashInvalidError, SessionPasswordNeededError
+from telethon.tl import functions, types
 
 from src.config_loader import _PROVIDER_DEFAULT_MODELS, SUPPORTED_LANGUAGES
 
@@ -28,8 +30,13 @@ CONFIG_HEADER = (
 PROVIDER_KEY_ENV = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 LOGIN_QR = "QR code (scan with Telegram on your phone)"
 LOGIN_CODE = "Login code (Telegram sends it to your apps)"
-# Telegram login tokens live about 30 s; a fixed timeout avoids container clock skew.
-QR_REFRESH_SECONDS = 25
+# Bounds for the wait computed from the token's expiry, in case the local clock is skewed.
+QR_WAIT_SECONDS = (5, 60)
+QR_LOGIN_SECONDS = 300
+
+
+class SwitchLoginMethod(Exception):
+    pass
 
 
 def ask(prompt: str, default: str = "") -> str:
@@ -127,43 +134,96 @@ def ask_credentials() -> tuple[int, str]:
     return ask_until("api_id", parse_api_id), ask_until("api_hash", parse_non_empty)
 
 
+def ask_login_code() -> str:
+    code = ask("Login code (leave empty to choose another way to log in)")
+    if not code:
+        raise SwitchLoginMethod
+    return code
+
+
+def ask_password() -> str:
+    while True:
+        password = getpass.getpass("2FA password: ")
+        if password:
+            return password
+        print("  ✗ Value is required")
+
+
 def print_qr(url: str) -> None:
-    qr = qrcode.QRCode(border=2)
+    qr = qrcode.QRCode()
     qr.add_data(url)
-    qr.print_ascii(invert=True)
+    if sys.stdout.isatty():
+        # explicit colors keep the code readable on light and dark terminal themes
+        qr.print_ascii(tty=True)
+    else:
+        qr.print_ascii(invert=True)
+
+
+def qr_wait_seconds(expires: datetime) -> float:
+    low, high = QR_WAIT_SECONDS
+    return min(max((expires - datetime.now(UTC)).total_seconds(), low), high)
 
 
 async def ask_2fa_password(client: TelegramClient) -> None:
     while True:
         try:
-            await client.sign_in(password=getpass.getpass("2FA password: "))
+            await client.sign_in(password=ask_password())
             return
         except PasswordHashInvalidError:
             print("  ✗ Wrong password, try again")
 
 
-async def sign_in_with_qr(client: TelegramClient) -> None:
-    print("  Scan the code: Telegram on your phone → Settings → Devices → Link Desktop Device")
-    qr = await client.qr_login()
-    while True:
-        print_qr(qr.url)
-        try:
-            await qr.wait(timeout=QR_REFRESH_SECONDS)
-            return
-        except asyncio.TimeoutError:
-            print("  The QR code expired, here is a new one")
+async def finish_accepted_token(client: TelegramClient, resp: object) -> bool:
+    """Complete a login the phone accepted after ``wait()`` timed out.
+
+    The refresh then returns the login result instead of a new token. Telethon only handles
+    this inside ``QRLogin.wait()``, so this mirrors its private calls.
+    """
+    if isinstance(resp, types.auth.LoginToken):
+        return False
+    if isinstance(resp, types.auth.LoginTokenMigrateTo):
+        await client._switch_dc(resp.dc_id)
+        resp = await client(functions.auth.ImportLoginTokenRequest(resp.token))
+    if not isinstance(resp, types.auth.LoginTokenSuccess):
+        raise TypeError(f"Unexpected QR login response: {type(resp).__name__}")
+    await client._on_login(resp.authorization.user)
+    return True
+
+
+async def sign_in_with_qr(client: TelegramClient) -> bool:
+    print("  On your phone: Telegram → Settings → Devices → Link Desktop Device, then scan")
+    print("  the code below. Telegram Desktop can't scan it.")
+    deadline = time.monotonic() + QR_LOGIN_SECONDS
+    try:
+        qr = await client.qr_login()
+        while True:
+            print_qr(qr.url)
+            try:
+                await qr.wait(timeout=qr_wait_seconds(qr.expires))
+                return True
+            except asyncio.TimeoutError:
+                pass
             await qr.recreate()
-        except SessionPasswordNeededError:
-            await ask_2fa_password(client)
-            return
+            if await finish_accepted_token(client, qr._resp):
+                return True
+            if time.monotonic() >= deadline:
+                print("  ✗ The QR code wasn't scanned in 5 minutes")
+                return False
+            print("  ✗ The QR code above has expired. Scan the new one below.")
+    except SessionPasswordNeededError:
+        await ask_2fa_password(client)
+        return True
 
 
-async def sign_in_with_code(client: TelegramClient) -> None:
+async def sign_in_with_code(client: TelegramClient) -> bool:
+    print("  If the code doesn't arrive, leave it empty and choose the QR code.")
     while True:
         try:
             # Telethon's default prompt also accepts a bot token and silently logs in as the bot.
-            await client.start(phone=ask_phone)
-            return
+            await client.start(phone=ask_phone, code_callback=ask_login_code, password=ask_password)
+            return True
+        except SwitchLoginMethod:
+            return False
         # start() gives up for good once a code expires (ValueError) or is wrong three times
         except (ValueError, RuntimeError):
             print("  ✗ The login code expired or was wrong, requesting a new one")
@@ -173,13 +233,11 @@ async def sign_in_user(client: TelegramClient) -> None:
     await client.connect()
     if await client.is_user_authorized():
         return
-    print("  The QR code needs Telegram on a phone: Telegram Desktop can't scan it.")
-    print("  If the login code doesn't arrive, press Ctrl+C and run setup again with the QR code.")
-    method = ask_choice("How do you want to log in?", [LOGIN_QR, LOGIN_CODE], "1")
-    if method == LOGIN_QR:
-        await sign_in_with_qr(client)
-    else:
-        await sign_in_with_code(client)
+    while True:
+        method = ask_choice("How do you want to log in?", [LOGIN_QR, LOGIN_CODE], "1")
+        sign_in = sign_in_with_qr if method == LOGIN_QR else sign_in_with_code
+        if await sign_in(client):
+            return
 
 
 async def login(session_path: Path) -> tuple[TelegramClient, dict[str, str], int]:

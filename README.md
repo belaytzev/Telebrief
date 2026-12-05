@@ -94,9 +94,9 @@ Send `/digest` to the bot to get the first digest right away. You can re-run the
 
 Sometimes Telegram accepts the login request but never delivers the code, for Telebrief and for other Telethon-based tools alike. Waiting rarely helps. Log in with a QR code instead:
 
-1. Press `Ctrl+C` and run the wizard again.
+1. Leave the login code empty and press Enter. The wizard asks again how you want to log in.
 2. Choose **QR code**, the default option.
-3. On your phone, open Telegram → **Settings** → **Devices** → **Link Desktop Device** and scan the code in the terminal. The code refreshes every 25 seconds until you scan it.
+3. On your phone, open Telegram → **Settings** → **Devices** → **Link Desktop Device** and scan the code in the terminal. The wizard shows a new code when the old one expires and stops after 5 minutes.
 4. If your account has two-step verification, enter the password when the wizard asks for it.
 
 The QR code needs the Telegram app on a phone: Telegram Desktop can't scan it. If the code in the terminal looks distorted, make the terminal window wider or the font smaller. `python -m src.collector` offers the same choice.
