@@ -322,7 +322,7 @@ async def main():
 
     client = TelegramClient("sessions/user", config.telegram_api_id, config.telegram_api_hash)
     print("Authenticating with Telegram User API...")
-    print("You will be prompted for your phone number and a login code.")
+    print("Log in with a QR code (Telegram on your phone) or a login code.")
     await sign_in_user(client)
     # the collector below opens its own client on the same session file
     await client.disconnect()

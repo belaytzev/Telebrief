@@ -79,7 +79,7 @@ docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD":/setup \
   ghcr.io/belaytzev/telebrief python main.py init /setup
 ```
 
-The wizard logs into your Telegram account (phone, code, 2FA), checks the bot token, lets you pick channels from your dialogs by number, and writes `.env`, `config.yaml`, `docker-compose.yml` and `sessions/user.session`. It takes your user ID from the login.
+The wizard logs into your Telegram account (QR code or phone and login code, then 2FA), checks the bot token, lets you pick channels from your dialogs by number, and writes `.env`, `config.yaml`, `docker-compose.yml` and `sessions/user.session`. It takes your user ID from the login.
 
 Then press **Start** in your bot's chat and launch the service:
 
@@ -89,6 +89,17 @@ docker compose logs -f telebrief
 ```
 
 Send `/digest` to the bot to get the first digest right away. You can re-run the wizard at any time: it reuses the existing session and asks before overwriting files.
+
+### If the login code doesn't arrive
+
+Sometimes Telegram accepts the login request but never delivers the code, for Telebrief and for other Telethon-based tools alike. Waiting rarely helps. Log in with a QR code instead:
+
+1. Leave the login code empty and press Enter. The wizard asks again how you want to log in.
+2. Choose **QR code**, the default option.
+3. On your phone, open Telegram → **Settings** → **Devices** → **Link Desktop Device** and scan the code in the terminal. The wizard shows a new code when the old one expires and stops after 5 minutes.
+4. If your account has two-step verification, enter the password when the wizard asks for it.
+
+The QR code needs the Telegram app on a phone: Telegram Desktop can't scan it. If the code in the terminal looks distorted, make the terminal window wider or the font smaller. `python -m src.collector` offers the same choice.
 
 To update to the latest release:
 
