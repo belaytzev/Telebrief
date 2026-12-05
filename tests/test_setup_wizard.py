@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from dotenv import dotenv_values
+from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
 
 from src.config_loader import load_config
 from src.setup_wizard import (
@@ -16,6 +17,8 @@ from src.setup_wizard import (
     parse_timezone,
     render_files,
     sign_in_user,
+    sign_in_with_code,
+    sign_in_with_qr,
     write_files,
 )
 
@@ -68,7 +71,8 @@ async def test_login_logs_out_bot_session(tmp_path, monkeypatch):
     def make_client(*_args):
         is_bot = not clients
         client = SimpleNamespace(
-            start=AsyncMock(),
+            connect=AsyncMock(),
+            is_user_authorized=AsyncMock(return_value=True),
             get_me=AsyncMock(return_value=SimpleNamespace(bot=is_bot, id=7, first_name="U")),
             log_out=AsyncMock(),
         )
@@ -99,9 +103,86 @@ async def test_sign_in_user_restarts_after_expired_code():
         ]
     )
 
-    await sign_in_user(SimpleNamespace(start=start))
+    await sign_in_with_code(SimpleNamespace(start=start))
 
     assert start.await_count == 3
+
+
+def make_unauthorized_client(**methods):
+    defaults = {
+        "connect": AsyncMock(),
+        "is_user_authorized": AsyncMock(return_value=False),
+        "start": AsyncMock(),
+        "qr_login": AsyncMock(),
+        "sign_in": AsyncMock(),
+    }
+    return SimpleNamespace(**(defaults | methods))
+
+
+def make_qr(wait_effects):
+    return SimpleNamespace(
+        url="tg://login?token=abc", wait=AsyncMock(side_effect=wait_effects), recreate=AsyncMock()
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_user_skips_choice_when_session_is_authorized(monkeypatch):
+    client = make_unauthorized_client()
+    client.is_user_authorized.return_value = True
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("no prompt expected"))
+
+    await sign_in_user(client)
+
+    client.qr_login.assert_not_awaited()
+    client.start.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_user_code_choice_uses_start(monkeypatch):
+    client = make_unauthorized_client()
+    monkeypatch.setattr("builtins.input", lambda _: "2")
+
+    await sign_in_user(client)
+
+    client.start.assert_awaited_once()
+    client.qr_login.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_user_defaults_to_qr_and_refreshes_expired_token(monkeypatch, capsys):
+    qr = make_qr([TimeoutError(), None])
+    client = make_unauthorized_client(qr_login=AsyncMock(return_value=qr))
+    monkeypatch.setattr("builtins.input", lambda _: "")
+
+    await sign_in_user(client)
+
+    qr.recreate.assert_awaited_once()
+    assert qr.wait.await_count == 2
+    assert "Link Desktop Device" in capsys.readouterr().out
+    client.start.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_sign_in_with_qr_asks_2fa_password_until_accepted(monkeypatch):
+    qr = make_qr([SessionPasswordNeededError(request=None)])
+    client = make_unauthorized_client(
+        qr_login=AsyncMock(return_value=qr),
+        sign_in=AsyncMock(side_effect=[PasswordHashInvalidError(request=None), None]),
+    )
+    passwords = iter(["wrong", "right"])
+    monkeypatch.setattr("src.setup_wizard.getpass.getpass", lambda _: next(passwords))
+
+    await sign_in_with_qr(client)
+
+    assert [c.kwargs for c in client.sign_in.await_args_list] == [
+        {"password": "wrong"},
+        {"password": "right"},
+    ]
+    qr.recreate.assert_not_awaited()
 
 
 @pytest.mark.unit
